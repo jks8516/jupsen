@@ -19,7 +19,7 @@
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.21"
+readonly SCRIPT_VERSION="2027-01-02.22"
 
 # ==========================================
 # Colors & Messages (community-scripts 방식)
@@ -265,7 +265,7 @@ function pick_rootfs() {
 # 내부 실행: 컨테이너 안에서 FreeLLMAPI 설치
 # ==========================================
 run_inside() {
-    header_info
+    # 배너는 진입점에서만 출력한다 (호스트 → pct exec 재주입 시 두 번 찍히지 않게)
 
     # setting_up_container / network_check 상당
     if ! command -v apt-get &>/dev/null; then
@@ -313,11 +313,13 @@ https://download.docker.com/linux/debian bookworm stable" \
         rm -f /etc/docker/daemon.json
     fi
     systemctl reset-failed docker 2>/dev/null || true
-    if ! systemctl enable --now docker; then
+    # systemctl enable의 sysv-sync 잡출력("Synchronizing state...")이
+    # msg_info 라인을 오염시키므로 전부 숨긴다.
+    if ! systemctl enable --now docker &>/dev/null; then
         msg_info "Docker 시작 실패 — vfs 드라이버로 재시도"
         mkdir -p /etc/docker
         printf '{ "storage-driver": "vfs" }\n' >/etc/docker/daemon.json
-        systemctl restart docker || {
+        systemctl restart docker &>/dev/null || {
             journalctl -u docker --no-pager | tail -n 20
             msg_error "Docker 서비스 시작 실패 (위 journal 로그 참고)"
         }
@@ -413,7 +415,9 @@ https://download.docker.com/linux/debian bookworm stable" \
     local ip
     ip=$(hostname -I | awk '{print $1}')
     echo ""
-    echo -e "${GREEN}FreeLLMAPI 설치 완료!${RESET}"
+    echo -e "${GREEN}══════════════════════════════════════════════════${RESET}"
+    echo -e "${GREEN}  ✔ FreeLLMAPI 설치 완료${RESET}"
+    echo -e "${GREEN}══════════════════════════════════════════════════${RESET}"
     echo -e "  ${YELLOW}대시보드:${RESET}  http://${ip}:${FLLM_PORT}"
     echo -e "  ${YELLOW}Base URL :${RESET}  http://${ip}:${FLLM_PORT}/v1"
     if [[ -n "$setup_code" ]]; then
@@ -425,16 +429,6 @@ https://download.docker.com/linux/debian bookworm stable" \
     echo -e "  ${CYAN}최초 접속 시 계정을 만들고 Keys 페이지에서 통합 API 키를 발급받으세요.${RESET}"
     echo -e "  ${CYAN}그 키로 테스트: curl http://${ip}:${FLLM_PORT}/v1/models -H 'Authorization: Bearer <키>'${RESET}"
     echo -e "  ${YELLOW}로그:${RESET}   docker logs -f freellmapi"
-    echo ""
-    echo -e "${YELLOW}OpenClaw 예시 (openclaw.json models.providers.freellmapi):${RESET}"
-    cat <<EOF
-  {
-    "baseUrl": "http://${ip}:${FLLM_PORT}/v1",
-    "apiKey": "<Keys 페이지에서 발급한 통합 키>",
-    "api": "openai-completions",
-    "models": []
-  }
-EOF
     echo ""
 }
 
@@ -723,17 +717,25 @@ run_host() {
     if [[ -n "$keyfile" ]]; then
         inject+=(--keyfile "$keyfile")
     fi
-    pct exec "$CTID" -- bash -s -- "${inject[@]}" <"$self"
+    local rc=0
+    pct exec "$CTID" -- bash -s -- "${inject[@]}" <"$self" || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        echo ""
+        echo -e "${GREEN}✔ 설치 절차 종료 (CT ${CTID})${RESET}"
+    fi
+    return $rc
 }
 
 # ==========================================
 # 진입점
 # ==========================================
 if [[ $INSIDE -eq 1 ]]; then
+    # 호스트에서 재주입된 실행: 배너는 호스트 단계에서 이미 출력됨
     run_inside
 elif command -v pvesh &>/dev/null; then
     run_host
 else
     # 컨테이너 안에서 직접 실행 (wget | bash)
+    header_info
     run_inside
 fi
