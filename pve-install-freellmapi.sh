@@ -19,7 +19,7 @@
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.15"
+readonly SCRIPT_VERSION="2027-01-02.16"
 
 # ==========================================
 # Colors & Messages (community-scripts 방식)
@@ -285,12 +285,17 @@ https://download.docker.com/linux/debian bookworm stable" \
 
     # NFS-backed rootfs에서는 overlay2가 동작하지 않는다 (docker 미지원 backing fs).
     # 그런 저장소(dir/NFS)에 놓인 CT는 vfs 드라이버로 시작한다.
+    # /var/lib/docker가 로컬 디스크 바인드 마운트면 overlay2를 쓴다.
     local docker_fs
     docker_fs=$(stat -f -c %T /var/lib/docker 2>/dev/null || stat -f -c %T /)
     if [[ "$docker_fs" == nfs* ]]; then
-        msg_info "NFS 루트 볼륨 감지: Docker 저장소 드라이버 vfs로 설정"
+        msg_info "NFS 볼륨 감지: Docker 저장소 드라이버 vfs로 설정"
         mkdir -p /etc/docker
         printf '{ "storage-driver": "vfs" }\n' >/etc/docker/daemon.json
+    elif grep -q '"vfs"' /etc/docker/daemon.json 2>/dev/null; then
+        # 이전에 vfs로 설정했던 이력(실패 재시도 등)이 있으면 overlay2로 되돌린다
+        msg_info "Docker 저장소 드라이버 overlay2로 복구"
+        rm -f /etc/docker/daemon.json
     fi
     if ! systemctl enable --now docker; then
         msg_info "Docker 시작 실패 — vfs 드라이버로 재시도"
@@ -587,21 +592,44 @@ run_host() {
     pct set "$CTID" --cores "$CORES" --memory "$RAM" --onboot 1 \
         --description "FreeLLMAPI - OpenAI 호환 무료 LLM API 프록시" 2>/dev/null || true
 
-    # Docker용 볼륨 (기존 마운트를 건드리지 않게 첫 빈 슬롯을 고른다. 이미 있으면 생략)
-    if ! pct config "$CTID" | grep -q 'mp=/var/lib/docker'; then
-        local mp_slot
-        mp_slot=$(for s in 0 1 2 3 4 5 6 7 8 9; do
-            pct get "$CTID" "mp${s}" &>/dev/null || { echo "$s"; break; }
-        done)
+    # Docker 데이터용 바인드 마운트: /var/lib/docker를 로컬 디스크 디렉터리로 덮는다.
+    # 비특권 CT는 호스트 root(uid 0) 소유 디렉터리에 접근할 수 없어(dockerd가
+    # "chmod /var/lib/docker: operation not permitted"로 죽는다) CT에 대응하는
+    # 호스트 uid로 chown하고 acl=1을 준다 (community-scripts와 동일 방식).
+    local mp_changed=0 mp_line="" mp_slot="" mp_dir="/var/lib/vz/freellmapi-${CTID}"
+    mp_line=$(pct config "$CTID" | grep 'mp=/var/lib/docker' | head -n1 || true)
+    if [[ $mp_line != *acl=1* ]]; then
+        if [[ $mp_line =~ ^(mp[0-9]):[[:space:]]*(.+),mp=/var/lib/docker ]]; then
+            mp_slot="${BASH_REMATCH[1]}"
+            mp_dir="${BASH_REMATCH[2]}"
+        else
+            local s
+            for s in 0 1 2 3 4 5 6 7 8 9; do
+                pct get "$CTID" "mp${s}" &>/dev/null || { mp_slot="mp${s}"; break; }
+            done
+        fi
         if [[ -n "$mp_slot" ]]; then
-            mkdir -p "/var/lib/vz/freellmapi-${CTID}"
-            pct set "$CTID" --mp"${mp_slot}" "/var/lib/vz/freellmapi-${CTID},mp=/var/lib/docker" 2>/dev/null || true
+            mkdir -p "$mp_dir"
+            local map_uid
+            map_uid=$(pct config "$CTID" | awk '/^lxc.idmap: u 0 /{print $4; exit}')
+            map_uid=${map_uid:-100000}
+            chown "$map_uid:$map_uid" "$mp_dir" 2>/dev/null || true
+            pct set "$CTID" --"$mp_slot" "${mp_dir},mp=/var/lib/docker,acl=1,dump=0" || true
+            mp_changed=1
+        else
+            msg_warn "빈 마운트 슬롯이 없어 /var/lib/docker를 별도 저장소에 붙이지 못합니다"
         fi
     fi
     msg_ok "리소스 설정"
 
     msg_info "컨테이너 시작 중"
-    if ! pct status "$CTID" | grep -q running; then
+    if pct status "$CTID" | grep -q running; then
+        # 실행 중에 마운트를 추가/수정하면 재시작해야 컨테이너 안에 걸린다
+        if [[ $mp_changed -eq 1 ]]; then
+            msg_info "마운트 적용을 위해 컨테이너를 재시작합니다"
+            pct restart "$CTID"
+        fi
+    else
         pct start "$CTID"
     fi
     # 네트워크 대기
