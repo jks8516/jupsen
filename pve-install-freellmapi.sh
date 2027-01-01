@@ -19,7 +19,7 @@
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.6"
+readonly SCRIPT_VERSION="2027-01-02.7"
 
 # ==========================================
 # Colors & Messages (community-scripts 방식)
@@ -168,6 +168,40 @@ function next_free_ctid() {
         id=$((id + 1))
     done
     echo "$id"
+}
+
+# CT 루트 볼륨을 만들 스토리지와 --rootfs 인자를 자동 고른다.
+# 노드마다 저장소 이름이 다를 수 있어(local-lvm/local-zfs 등) 하드코딩하지 않는다.
+# 우선순위: LVM-thin > ZFS > dir > LVM(두께 타입은 용량 지정 불가라 볼륨명만)
+function pick_rootfs() {
+    local name type dir_fallback="" lvm_fallback=""
+    while read -r name type; do
+        case "$type" in
+            lvmthin | zfs) ROOTFS="${name}:${DISK}G"; return 0 ;;
+            dir) [[ -z "$dir_fallback" ]] && dir_fallback="$name" ;;
+            lvm) [[ -z "$lvm_fallback" ]] && lvm_fallback="$name" ;;
+        esac
+    done < <(pvesm status -content images 2>/dev/null | awk 'NR>1 && $3 == "active" {print $1, $2}')
+    [[ -n "$dir_fallback" ]] && { ROOTFS="${dir_fallback}:${DISK}G"; return 0; }
+    [[ -n "$lvm_fallback" ]] && { ROOTFS="$lvm_fallback"; return 0; }
+    return 1
+}
+
+# CT 루트 볼륨을 만들 스토리지와 --rootfs 인자를 자동 고른다.
+# 노드마다 이름이 다를 수 있어(local-lvm/local-zfs 등) 하드코딩하지 않는다.
+# 우선순위: LVM-thin > ZFS > dir > LVM(두께 타입은 용량 지정 불가라 볼륨만 지정)
+function pick_rootfs() {
+    local name type dir_fallback="" lvm_fallback=""
+    while read -r name type; do
+        case "$type" in
+            lvmthin | zfs) ROOTFS="${name}:${DISK}G"; return 0 ;;
+            dir) [[ -z "$dir_fallback" ]] && dir_fallback="$name" ;;
+            lvm) [[ -z "$lvm_fallback" ]] && lvm_fallback="$name" ;;
+        esac
+    done < <(pvesm status -content images 2>/dev/null | awk 'NR>1 && $3 == "active" {print $1, $2}')
+    [[ -n "$dir_fallback" ]] && { ROOTFS="${dir_fallback}:${DISK}G"; return 0; }
+    [[ -n "$lvm_fallback" ]] && { ROOTFS="$lvm_fallback"; return 0; }
+    return 1
 }
 
 # ==========================================
@@ -410,32 +444,38 @@ run_host() {
     # --- LXC 생성 (없을 때만) ---
     if ! ct_exists "$CTID"; then
         msg_info "LXC 컨테이너 생성 중 (CT $CTID)"
+
+        # Debian 12 표준 템플릿: 이미 캐시에 있으면 재사용, 없으면 받는 목록에서
+        # debian-12-standard만 고른다 (turnkey 등 변형 템플릿 오선택 방지).
         local template
-        template=$(pveam available --section local 2>/dev/null | awk '$2 ~ /debian-12/ {print $2}' | tail -n1)
+        template=$(ls -1 /var/lib/vz/template/cache/debian-12-standard_*.tar.* 2>/dev/null | tail -n1)
+        template="${template#/var/lib/vz/template/cache/}"
         if [[ -z "$template" ]]; then
-            template=$(pveam available 2>/dev/null | awk '$2 ~ /debian-12/ {print $2}' | tail -n1)
-            if [[ -n "$template" ]]; then
-                msg_info "Debian 12 템플릿 다운로드 중"
-                pveam download local "$template" 2>/dev/null || true
-                template="${template##*/}"
-            fi
+            msg_info "Debian 12 템플릿 다운로드 중"
+            template=$(pveam available 2>/dev/null | awk '$2 ~ /^debian-12-standard/ {print $2}' | tail -n1)
+            [[ -n "$template" ]] || msg_error "Debian 12 템플릿 목록을 받았습니다. 'pveam update' 후 다시 실행하세요"
+            pveam download local "$template" >/dev/null 2>&1 \
+                || msg_error "템플릿 다운로드 실패: $template (수동: pveam download local $template)"
         fi
-        if [[ -z "$template" ]]; then
-            msg_error "Debian 12 템플릿이 없습니다: pveam update 후 다시 실행하세요"
-        fi
+
+        # 루트 볼륨 저장소 자동 선택 (local-lvm 하드코딩 시 없는 노드에서 255로 실패)
+        ROOTFS=""
+        pick_rootfs || msg_error "CT 볼륨을 만들 저장소(content=images)가 없습니다. GUI 저장소를 확인하세요"
+        msg_info "루트 볼륨 저장소: ${ROOTFS%%:*} (${DISK}GB)"
 
         # pct create는 호출자 umask로 템플릿을 추출한다. umask가 까다로운(027) 셸에서
         # 실행하면 컨테이너 /etc가 750이 되어 컨테이너 내부 apt가 깨진다.
         # 호출 동안만 022로 되돌린다 (community-scripts의 _pct_create와 동일).
+        # || 로 rc를 받아야 set -e에 죽지 않고 create_log를 보여줄 수 있다.
         local opts=(--unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM"
-            --swap 512 --rootfs "local-lvm:${DISK}G" --net0 name=eth0,bridge=vmbr0,ip=dhcp
+            --swap 512 --rootfs "$ROOTFS" --net0 name=eth0,bridge=vmbr0,ip=dhcp
             --description "FreeLLMAPI - OpenAI 호환 무료 LLM API 프록시" --onboot 1)
         local create_log="/tmp/freellmapi-create-$$.log"
         local prev rc
         prev=$(umask)
         umask 022
-        pct create "$CTID" "local:vztmpl/${template}" "${opts[@]}" >"$create_log" 2>&1
-        rc=$?
+        rc=0
+        pct create "$CTID" "local:vztmpl/${template}" "${opts[@]}" >"$create_log" 2>&1 || rc=$?
         umask "$prev"
         if [[ $rc -ne 0 ]]; then
             if grep -qiE 'already exists|already in use' "$create_log"; then
@@ -444,8 +484,8 @@ run_host() {
                 CTID=$(next_free_ctid "$((CTID + 1))")
                 msg_warn "CT $old_ctid 를 다른 프로세스가 선점했습니다. CT $CTID 으로 재시도"
                 umask 022
-                pct create "$CTID" "local:vztmpl/${template}" "${opts[@]}" >"$create_log" 2>&1
-                rc=$?
+                rc=0
+                pct create "$CTID" "local:vztmpl/${template}" "${opts[@]}" >"$create_log" 2>&1 || rc=$?
                 umask "$prev"
                 [[ $rc -ne 0 ]] && {
                     cat "$create_log"
@@ -453,9 +493,10 @@ run_host() {
                 }
             else
                 cat "$create_log"
-                msg_error "LXC 컨테이너 생성 실패"
+                msg_error "LXC 컨테이너 생성 실패 (CT $CTID, pct 종료 코드 $rc)"
             fi
         fi
+        rm -f "$create_log"
         msg_ok "LXC 컨테이너 생성"
     else
         echo -e "  ${YELLOW}이미 컨테이너 CT $CTID 가 존재합니다. 설정을 적용합니다.${RESET}"
