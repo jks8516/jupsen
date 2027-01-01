@@ -8,14 +8,14 @@
 # FreeLLMAPI — 가상 LXC 컨테이너에 OpenAI 호환 무료 LLM API 프록시 설치
 #
 # Usage:
-#   bash -c "$(wget -qLO - 'https://raw.githubusercontent.com/jks8516/pve-scripts/main/pve-install-freellmapi.sh?r='$RANDOM)"
+#   bash -c "$(wget -qLO - https://raw.githubusercontent.com/jks8516/pve-scripts/main/pve-install-freellmapi.sh?v=$(date +%s))"
 #
 # PVE 호스트에서 실행하면 LXC 컨테이너를 만들고 스스로 컨테이너 안에서 다시 실행된다.
 # 컨테이너 안에서 직접 실행해도 된다.
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.1"
+readonly SCRIPT_VERSION="2027-01-02.2"
 
 # ==========================================
 # Colors & Messages (community-scripts 방식)
