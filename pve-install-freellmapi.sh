@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 
 # Copyright (c) 2025-2026 jupsen
-# License: MIT | https://github.com/jupsen/pve-scripts/raw/main/LICENSE
-# Source: https://github.com/jupsen/pve-scripts
+# License: MIT | https://github.com/jks8516/jupsen/raw/main/LICENSE
+# Source: https://github.com/jks8516/jupsen
 # Style: community-scripts.org (https://community-scripts.org) 설치 스크립트 규약
 #
 # FreeLLMAPI — 가상 LXC 컨테이너에 OpenAI 호환 무료 LLM API 프록시 설치
 #
 # Usage:
-#   bash -c "$(wget -qLO - https://jupsen.github.io/pve-scripts/pve-install-freellmapi.sh?v=$(date +%s%N))"
+#   bash -c "$(wget -qLO - https://jks8516.github.io/jupsen/pve-install-freellmapi.sh?v=$(date +%s%N))"
 #
 # PVE 호스트에서 실행하면 LXC 컨테이너를 만들고 스스로 컨테이너 안에서 다시 실행된다.
 # 컨테이너 안에서 직접 실행해도 된다.
@@ -19,7 +19,7 @@
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.12"
+readonly SCRIPT_VERSION="2027-01-02.13"
 
 # ==========================================
 # Colors & Messages (community-scripts 방식)
@@ -614,9 +614,8 @@ run_host() {
         self="/tmp/freellmapi-self.$$"
         local urls=(
             "${SCRIPT_URL:-}"
-            "https://raw.githubusercontent.com/jupsen/pve-scripts/main/pve-install-freellmapi.sh?v=$(date +%s%N)"
-            "https://jupsen.github.io/pve-scripts/pve-install-freellmapi.sh?v=$(date +%s%N)"
-            "https://raw.githubusercontent.com/jks8516/pve-scripts/main/pve-install-freellmapi.sh?v=$(date +%s%N)"
+            "https://raw.githubusercontent.com/jks8516/jupsen/main/pve-install-freellmapi.sh?v=$(date +%s%N)"
+            "https://jks8516.github.io/jupsen/pve-install-freellmapi.sh?v=$(date +%s%N)"
             "https://jks8516.github.io/pve-scripts/pve-install-freellmapi.sh?v=$(date +%s%N)"
         )
         local u
