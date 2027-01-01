@@ -56,9 +56,9 @@
   <div class="sub">개인용 Proxmox VE helper scripts · GitHub Pages 서빙</div>
   <div id="list"></div>
   <div class="foot">
-    옵션(CTID, STORAGE, BRIDGE, PASSWORD, BOOKS_PATH, WITH_REDIS)은 명령 앞에
-    <code>KEY=value</code> 형태로 붙이면 됩니다. 예:<br>
-    <code>CTID=101 BOOKS_PATH=/mnt/nas/books bash -c "$(curl -fsSL …)"</code>
+    옵션(CTID, STORAGE, BRIDGE, PASSWORD, FLLM_PORT, CT_CORES, CT_MEMORY, CT_DISK, LAN_BIND)은
+    명령 앞에 <code>KEY=value</code> 형태로 붙이면 됩니다. 예:<br>
+    <code>CTID=101 FLLM_PORT=3001 bash -c "$(curl -fsSL …)"</code>
   </div>
 </div>
 <div class="toast" id="toast">클립보드에 복사했습니다</div>
@@ -67,48 +67,10 @@
 // ── 스크립트 목록: 새 스크립트는 여기 항목만 추가하면 됩니다 ──────────────
 const SCRIPTS = [
   {
-    file: "pve-install-bookoasis.sh",
-    name: "BookOasis (북 오아시스)",
-    desc: "BookOasis_stable을 LXC(Debian 12)로 설치 — venv + systemd 서비스, Redis 선택 연동, 포트 5930",
-    repo: "https://github.com/leeyj/BookOasis_stable",
-  },
-  {
-    file: "pve-install-komga-enhanced.sh",
-    name: "Komga Enhanced",
-    desc: "Komga Enhanced(다운로더 내장 포크)를 LXC(Debian 12) + Docker로 설치 — gallery-dl 자동 다운로드, 포트 25600",
-    repo: "https://github.com/08shiro80/komga-enhanced",
-  },
-  {
-    file: "pve-install-bookkor-dl.sh",
-    name: "Bookkor Downloader (bookkor-dl)",
-    desc: "북코(Bookkor) 웹소설을 시드 목록으로 받아 EPUB/TXT로 저장 — LXC 안에 설치, systemd timer로 매일 자동. 출력 폴더를 Komga/BookOasis 라이브러리로 지정 (LXC 안에서 실행)",
-    repo: "https://bookkor.com",
-  },
-  {
     file: "pve-install-freellmapi.sh",
     name: "FreeLLMAPI",
     desc: "FreeLLMAPI(87개 무료 LLM을 하나의 OpenAI 호환 엔드포인트로)를 LXC(Debian 12) + Docker로 설치 — 통합 키/폴백 라우팅 대시보드, 포트 3001",
     repo: "https://github.com/tashfeenahmed/freellmapi",
-  },
-  {
-    file: "pve-install-vodrecorder.sh",
-    name: "VODRecorder (Proxmox)",
-    desc: "치지직·유튜브·씨미 녹화/아카이빙 — 호스트에서 실행하면 LXC 자동 생성(비특권+nesting) 후 Docker 스택 설치, 채팅 수집 기본 포함, 재실행 시 업데이트만, 포트 8080",
-    repo: "https://github.com/PCBiS/VODRecorder",
-    usage: [
-      { label: "PVE 호스트에서 (LXC 생성 + 허브+채팅 설치)", cmd: 'curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-vodrecorder.sh | sudo bash' },
-      { label: "CT ID 지정 + 재생성", cmd: 'curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-vodrecorder.sh | sudo bash -s -- 210 --recreate-ct' },
-    ],
-  },
-  {
-    file: "syno-install-vodrecorder.sh",
-    name: "VODRecorder (시놀로지 DSM)",
-    desc: "VODRecorder를 시놀 Container Manager에 설치 — SSH로 실행, compose·폴더·UID 10001 권한·.env 자동, 채팅(VODR_CHAT=1) 지원, 자동 시청 미지원(Docker 버전), 포트 8080",
-    repo: "https://github.com/PCBiS/VODRecorder",
-    usage: [
-      { label: "DSM SSH에서 (sudo)", cmd: 'curl -fsSL https://jks8516.github.io/pve-scripts/syno-install-vodrecorder.sh | sudo bash' },
-      { label: "치지직 채팅 수집 포함", cmd: 'curl -fsSL https://jks8516.github.io/pve-scripts/syno-install-vodrecorder.sh | sudo VODR_CHAT=1 bash' },
-    ],
   },
 ];
 
