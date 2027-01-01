@@ -116,17 +116,25 @@ host_mode() {
     fi
   else
     section "LXC 생성 (CT $VMID)"
-    # 저장소 탐지
+    # CT 디스크 저장소 탐지 — 컨테이너 디스크(images/rootdir)를 담을 수 있는 것만
     if [[ -z "$CT_STORAGE" ]]; then
-      for s in local-lvm local; do
-        if pvesm status -storage "$s" &>/dev/null; then CT_STORAGE="$s"; break; fi
+      local DISK_CANDS
+      DISK_CANDS=$( { pvesm status -content images 2>/dev/null; pvesm status -content rootdir 2>/dev/null; } \
+        | awk 'NR>1 && $2=="active"{print $1}' | sort -u)
+      for s in local-lvm local-zfs $DISK_CANDS; do
+        if grep -qx "$s" <<<"$DISK_CANDS"; then CT_STORAGE="$s"; break; fi
       done
     fi
-    [[ -n "$CT_STORAGE" ]] || { echo "사용 가능한 저장소를 찾지 못했습니다 (--ct-storage 지정)"; exit 1; }
+    [[ -n "$CT_STORAGE" ]] || { echo "컨테이너 디스크를 담을 수 있는 저장소가 없습니다 (--ct-storage 지정)"; exit 1; }
+    # 템플릿(vztmpl) 저장소 탐지 — 보통 local (CT 디스크 저장소와 달라도 됨)
+    local TPL_CANDS TPL_STORAGE
+    TPL_CANDS=$(pvesm status -content vztmpl 2>/dev/null | awk 'NR>1 && $2=="active"{print $1}')
+    if grep -qx local <<<"$TPL_CANDS"; then TPL_STORAGE=local; else TPL_STORAGE=$(head -1 <<<"$TPL_CANDS"); fi
+    [[ -n "$TPL_STORAGE" ]] || { echo "vztmpl(템플릿) 저장소가 없습니다"; exit 1; }
     # Debian 템플릿 탐지(12/3 standard, 최신) — 없으면 pveam으로 receive
     find_tpl() {
-      pvesm list "$CT_STORAGE" --content vztmpl 2>/dev/null \
-        | grep -oE "${CT_STORAGE}:vztmpl/[^[:space:]]*debian-1[23]-standard[^[:space:]]*" | sort | tail -1
+      pvesm list "$TPL_STORAGE" --content vztmpl 2>/dev/null \
+        | grep -oE "${TPL_STORAGE}:vztmpl/[^[:space:]]*debian-1[23]-standard[^[:space:]]*" | sort | tail -1
     }
     local TPL_VOL
     TPL_VOL=$(find_tpl || true)
@@ -137,7 +145,7 @@ host_mode() {
       local AVAIL
       AVAIL=$(pveam available --section system | awk '$2 ~ /^debian-1[23]-standard/{v=$2} END{print v}')
       [[ -n "$AVAIL" ]] || { echo "pveam 목록에 Debian 이미지가 없습니다"; exit 1; }
-      pveam download "$CT_STORAGE" "$AVAIL"
+      pveam download "$TPL_STORAGE" "$AVAIL"
       TPL_VOL=$(find_tpl || true)
       [[ -n "$TPL_VOL" ]] || { echo "받은 템플릿 경로를 찾지 못했습니다: $AVAIL"; exit 1; }
     fi
@@ -145,7 +153,7 @@ host_mode() {
     [[ -n "$BRIDGE" ]] || BRIDGE=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
     [[ -n "$BRIDGE" ]] || { echo "브리지를 찾지 못했습니다 (--bridge 지정)"; exit 1; }
 
-    info "ct $VMID 생성: 템플릿=$(basename "$TPL_VOL"), 저장소=$CT_STORAGE, 브리지=$BRIDGE, ${CORES}코어/${MEMORY}MB/${DISK_GB}G (비특권+nesting)"
+    info "ct $VMID 생성: 템플릿=$(basename "$TPL_VOL")($TPL_STORAGE), 디스크저장소=$CT_STORAGE, 브리지=$BRIDGE, ${CORES}코어/${MEMORY}MB/${DISK_GB}G (비특권+nesting)"
     pct create "$VMID" "$TPL_VOL" \
       --hostname "$CT_NAME" \
       --unprivileged 1 --features nesting=1 \
