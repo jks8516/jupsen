@@ -13,12 +13,13 @@
 # PVE 호스트에서 실행하면 LXC 컨테이너를 만들고 스스로 컨테이너 안에서 다시 실행된다.
 # 컨테이너 안에서 직접 실행해도 된다.
 #
-# 대화형 설정(기본): whiptail 폼으로 CTID/디스크/코어/RAM/포트를 묻는다.
-#   --yes로 건너뛰기, 환경변수 var_ctid/var_disk/var_cpu/var_ram/var_port로 프리필.
+# 대화형 설정(기본): whiptail --yesno/--inputbox로 CTID/디스크/코어/RAM/포트를 묻는다
+#   (community-scripts ui/menu.func와 동일 규약). --yes로 건너뛰기,
+#   환경변수 var_ctid/var_disk/var_cpu/var_ram/var_port로 프리필.
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.4"
+readonly SCRIPT_VERSION="2027-01-02.5"
 
 # ==========================================
 # Colors & Messages (community-scripts 방식)
@@ -310,6 +311,22 @@ function ask_field() {
     fi
 }
 
+# whiptail/dialog 순차 입력 질문. community-scripts ui/menu.func의 공식
+# 캐프처 패턴(3>&1 1>&2 2>&3)을 그대로 쓴다: 입력값은 fd1로 받고,
+# 그리기는 /dev/tty, 에러·usage는 터미널에 그대로 보인다.
+function ask_field_ui() {
+    local ui="$1" prompt="$2" varname="$3" cur ans
+    cur="${!varname}"
+    if ! ans=$("$ui" --backtitle "FreeLLMAPI Installer v${SCRIPT_VERSION}" \
+        --title " FreeLLMAPI 설정 " --inputbox "$prompt" 10 60 "$cur" 3>&1 1>&2 2>&3); then
+        echo "취소되었습니다."
+        exit 0
+    fi
+    if [[ -n "$ans" ]]; then
+        printf -v "$varname" '%s' "$ans"
+    fi
+}
+
 function ask_settings() {
     [[ "$ASK" -eq 1 && -t 1 ]] || return 0
 
@@ -317,21 +334,19 @@ function ask_settings() {
     command -v whiptail &>/dev/null && ui="whiptail"
     if [[ -z "$ui" ]] && command -v dialog &>/dev/null; then ui="dialog"; fi
 
-    local temp_config="/tmp/freellmapi.$$"
     if [[ -n "$ui" ]]; then
-        if ! "$ui" --backtitle "FreeLLMAPI Installer v${SCRIPT_VERSION}" --title " FreeLLMAPI 설치 " \
-            --form "LXC 컨테이너 설정을 입력하세요. 이미 있는 CTID면 설정만 적용합니다." 15 65 5 \
-            "CTID:" 1 1 "$CTID" 1 30 6 0 \
-            "디스크(GB):" 2 1 "$DISK" 2 30 6 0 \
-            "CPU 코어:" 3 1 "$CORES" 3 30 4 0 \
-            "RAM (MB):" 4 1 "$RAM" 4 30 6 0 \
-            "API 포트:" 5 1 "$FLLM_PORT" 5 30 6 0 \
-            2>"$temp_config"; then
-            rm -f "$temp_config"
-            echo "취소되었습니다."
-            exit 0
+        # 공식 스크립트(menu.func)와 동일하게 --yesno로 시작하고 --inputbox로 받는다.
+        # (공식은 --form을 쓰지 않는다. whiptail/dialog 모두 --inputbox 문법이 같다.)
+        if ! "$ui" --backtitle "FreeLLMAPI Installer v${SCRIPT_VERSION}" \
+            --title " FreeLLMAPI 설정 " \
+            --yesno "컨테이너 설정을 직접 지정하시겠습니까?\n\n아니오를 누르면 기본값으로 설치합니다." 10 60; then
+            return 0
         fi
-        IFS='/' read -r CTID DISK CORES RAM FLLM_PORT <"$temp_config" || true
+        ask_field_ui "$ui" "LXC 컨테이너 ID\n(이미 있는 CTID이면 그 컨테이너에 설정만 적용)" CTID
+        ask_field_ui "$ui" "rootfs 디스크 용량 (GB)" DISK
+        ask_field_ui "$ui" "CPU 코어 수" CORES
+        ask_field_ui "$ui" "RAM (MB)" RAM
+        ask_field_ui "$ui" "FreeLLMAPI API 포트" FLLM_PORT
     else
         echo ""
         msg_info "whiptail/dialog이 없어 텍스트로 설정을 묻습니다 (Enter만 누르면 기본값)"
@@ -341,9 +356,8 @@ function ask_settings() {
         ask_field "RAM MB" RAM
         ask_field "API 포트" FLLM_PORT
     fi
-    rm -f "$temp_config"
 
-    # 폼에서 CTID를 비우면 다시 다음 빈 번호로
+    # 질문에서 CTID를 비우면 다시 다음 빈 번호로
     if [[ -z "$CTID" ]]; then
         CTID=$(pvesh get /cluster/nextid 2>/dev/null || echo "201")
         [[ "$CTID" =~ ^[0-9]+$ ]] || CTID="201"
