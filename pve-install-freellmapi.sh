@@ -19,7 +19,7 @@
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.8"
+readonly SCRIPT_VERSION="2027-01-02.9"
 
 # ==========================================
 # Colors & Messages (community-scripts 방식)
@@ -173,8 +173,25 @@ function next_free_ctid() {
 # CT 루트 볼륨을 만들 스토리지와 --rootfs 인자를 자동 고른다.
 # 노드마다 저장소 이름이 다를 수 있어(local-lvm/local-zfs 등) 하드코딩하지 않는다.
 # 우선순위: LVM-thin > ZFS > dir > LVM(두께 타입은 용량 지정 불가라 볼륨명만)
+# 1차로 pvesm(API)을 쓰지만 저장소 하나만 탐색 실패해도 출력이 비어버릴 수 있어,
+# 실패하면 정의 파일 /etc/pve/storage.cfg를 직접 파싱해 재시도한다.
+function parse_storage_cfg() {
+    # "type name" 형식으로 content에 images를 가진 저장소만 출력한다.
+    # content 라인이 없으면 타입 기본값(dir/nfs/lvm/lvmthin/zfs는 images 포함, pbs는 제외)을 쓴다.
+    awk '
+        /^[[:alpha:]]+:/ {
+            if (name != "" && has) print type, name
+            type = $1; sub(/:$/, "", type); name = $2
+            has = (type == "pbs") ? 0 : 1
+        }
+        /^[[:space:]]+content/ { has = ($0 ~ /(^|[ ,])images([ ,]|$)/) ? 1 : 0 }
+        END { if (name != "" && has) print type, name }
+    ' /etc/pve/storage.cfg 2>/dev/null
+}
+
 function pick_rootfs() {
     local name type dir_fallback="" lvm_fallback=""
+
     while read -r name type; do
         case "$type" in
             lvmthin | zfs) ROOTFS="${name}:${DISK}G"; return 0 ;;
@@ -182,6 +199,16 @@ function pick_rootfs() {
             lvm) [[ -z "$lvm_fallback" ]] && lvm_fallback="$name" ;;
         esac
     done < <(pvesm status -content images 2>/dev/null | awk 'NR>1 && $3 == "active" {print $1, $2}')
+
+    # pvesm이 아무것도 못 돌려줬으면 정의 파일을 직접 읽는다
+    while read -r type name; do
+        case "$type" in
+            lvmthin | zfs) ROOTFS="${name}:${DISK}G"; return 0 ;;
+            dir | nfs) [[ -z "$dir_fallback" ]] && dir_fallback="$name" ;;
+            lvm) [[ -z "$lvm_fallback" ]] && lvm_fallback="$name" ;;
+        esac
+    done < <(parse_storage_cfg)
+
     [[ -n "$dir_fallback" ]] && { ROOTFS="${dir_fallback}:${DISK}G"; return 0; }
     [[ -n "$lvm_fallback" ]] && { ROOTFS="$lvm_fallback"; return 0; }
     return 1
@@ -448,7 +475,13 @@ run_host() {
 
         # 루트 볼륨 저장소 자동 선택 (local-lvm 하드코딩 시 없는 노드에서 255로 실패)
         ROOTFS=""
-        pick_rootfs || msg_error "CT 볼륨을 만들 저장소(content=images)가 없습니다. GUI 저장소를 확인하세요"
+        pick_rootfs || {
+            echo -e "${CYAN}--- pvesm status 실제 출력 ---${RESET}"
+            pvesm status 2>&1 | head -n 8
+            echo -e "${CYAN}--- /etc/pve/storage.cfg 저장소 정의 ---${RESET}"
+            grep -E '^[a-z]+: ' /etc/pve/storage.cfg 2>/dev/null || echo "(/etc/pve/storage.cfg 없음)"
+            msg_error "CT 볼륨을 만들 저장소(content=images)가 없습니다. 위 출력 참고 후 GUI 저장소를 확인하세요"
+        }
         msg_info "루트 볼륨 저장소: ${ROOTFS%%:*} (${DISK}GB)"
 
         # pct create는 호출자 umask로 템플릿을 추출한다. umask가 까다로운(027) 셸에서
