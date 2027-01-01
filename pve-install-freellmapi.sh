@@ -187,23 +187,6 @@ function pick_rootfs() {
     return 1
 }
 
-# CT 루트 볼륨을 만들 스토리지와 --rootfs 인자를 자동 고른다.
-# 노드마다 이름이 다를 수 있어(local-lvm/local-zfs 등) 하드코딩하지 않는다.
-# 우선순위: LVM-thin > ZFS > dir > LVM(두께 타입은 용량 지정 불가라 볼륨만 지정)
-function pick_rootfs() {
-    local name type dir_fallback="" lvm_fallback=""
-    while read -r name type; do
-        case "$type" in
-            lvmthin | zfs) ROOTFS="${name}:${DISK}G"; return 0 ;;
-            dir) [[ -z "$dir_fallback" ]] && dir_fallback="$name" ;;
-            lvm) [[ -z "$lvm_fallback" ]] && lvm_fallback="$name" ;;
-        esac
-    done < <(pvesm status -content images 2>/dev/null | awk 'NR>1 && $3 == "active" {print $1, $2}')
-    [[ -n "$dir_fallback" ]] && { ROOTFS="${dir_fallback}:${DISK}G"; return 0; }
-    [[ -n "$lvm_fallback" ]] && { ROOTFS="$lvm_fallback"; return 0; }
-    return 1
-}
-
 # ==========================================
 # 내부 실행: 컨테이너 안에서 FreeLLMAPI 설치
 # ==========================================
@@ -453,6 +436,11 @@ run_host() {
         if [[ -z "$template" ]]; then
             msg_info "Debian 12 템플릿 다운로드 중"
             template=$(pveam available 2>/dev/null | awk '$2 ~ /^debian-12-standard/ {print $2}' | tail -n1)
+            if [[ -z "$template" ]]; then
+                # 목록 인덱스가 없으면 한 번 갱신 후 재시도
+                pveam update >/dev/null 2>&1 || true
+                template=$(pveam available 2>/dev/null | awk '$2 ~ /^debian-12-standard/ {print $2}' | tail -n1)
+            fi
             [[ -n "$template" ]] || msg_error "Debian 12 템플릿 목록을 받지 못했습니다. 'pveam update' 후 다시 실행하세요"
             pveam download local "$template" >/dev/null 2>&1 \
                 || msg_error "템플릿 다운로드 실패: $template (수동: pveam download local $template)"
