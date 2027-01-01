@@ -12,10 +12,13 @@
 #
 # PVE 호스트에서 실행하면 LXC 컨테이너를 만들고 스스로 컨테이너 안에서 다시 실행된다.
 # 컨테이너 안에서 직접 실행해도 된다.
+#
+# 대화형 설정(기본): whiptail 폼으로 CTID/디스크/코어/RAM/포트를 묻는다.
+#   --yes로 건너뛰기, 환경변수 var_ctid/var_disk/var_cpu/var_ram/var_port로 프리필.
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.3"
+readonly SCRIPT_VERSION="2027-01-02.4"
 
 # ==========================================
 # Colors & Messages (community-scripts 방식)
@@ -101,6 +104,7 @@ EOF
 # ==========================================
 INSIDE=0
 CTID=""
+ARG_CTID=""
 DISK="8"
 CORES="2"
 RAM="2048"
@@ -115,10 +119,20 @@ while [[ $# -gt 0 ]]; do
         --keyfile) FLLM_KEYFILE="$2"; shift ;;
         --yes) ASK=0 ;;
         --port=*) FLLM_PORT="${1#*=}" ;;
-        *) CTID="$1" ;;
+        --disk=*) DISK="${1#*=}" ;;
+        --cores=*) CORES="${1#*=}" ;;
+        --ram=*) RAM="${1#*=}" ;;
+        *) ARG_CTID="$1" ;;
     esac
     shift
 done
+
+# 환경변수 프리필 (community-scripts의 var_cpu/var_disk 규약. CLI 인자가 우선)
+CTID="${ARG_CTID:-${var_ctid:-}}"
+DISK="${var_disk:-$DISK}"
+CORES="${var_cpu:-$CORES}"
+RAM="${var_ram:-$RAM}"
+FLLM_PORT="${var_port:-$FLLM_PORT}"
 
 if [[ -n "$CTID" && ! "$CTID" =~ ^[0-9]+$ ]]; then
     msg_error "CTID는 숫자여야 합니다: '$CTID'"
@@ -283,6 +297,64 @@ EOF
 # ==========================================
 # 호스트 실행: LXC 생성 후 내부로 재주입
 # ==========================================
+
+# 대화형 설정 폼. community-scripts는 ui/menu.func 전체가 whiptail 기반이고
+# (PVE/Debian에 기본 설치), whiptail이 없는 배포판은 평문 질문으로 대체한다.
+# dialog는 대안 프론트엔드, 둘 다 없어도 질문 자체는 건너뛰지 않는다.
+function ask_field() {
+    local prompt="$1" varname="$2" ans
+    printf '  %s [%s]: ' "$prompt" "${!varname}"
+    IFS= read -r ans </dev/tty || true
+    if [[ -n "$ans" ]]; then
+        printf -v "$varname" '%s' "$ans"
+    fi
+}
+
+function ask_settings() {
+    [[ "$ASK" -eq 1 && -t 1 ]] || return 0
+
+    local ui=""
+    command -v whiptail &>/dev/null && ui="whiptail"
+    if [[ -z "$ui" ]] && command -v dialog &>/dev/null; then ui="dialog"; fi
+
+    local temp_config="/tmp/freellmapi.$$"
+    if [[ -n "$ui" ]]; then
+        if ! "$ui" --backtitle "FreeLLMAPI Installer v${SCRIPT_VERSION}" --title " FreeLLMAPI 설치 " \
+            --form "LXC 컨테이너 설정을 입력하세요. 이미 있는 CTID면 설정만 적용합니다." 15 65 5 \
+            "CTID:" 1 1 "$CTID" 1 30 6 0 \
+            "디스크(GB):" 2 1 "$DISK" 2 30 6 0 \
+            "CPU 코어:" 3 1 "$CORES" 3 30 4 0 \
+            "RAM (MB):" 4 1 "$RAM" 4 30 6 0 \
+            "API 포트:" 5 1 "$FLLM_PORT" 5 30 6 0 \
+            2>"$temp_config"; then
+            rm -f "$temp_config"
+            echo "취소되었습니다."
+            exit 0
+        fi
+        IFS='/' read -r CTID DISK CORES RAM FLLM_PORT <"$temp_config" || true
+    else
+        echo ""
+        msg_info "whiptail/dialog이 없어 텍스트로 설정을 묻습니다 (Enter만 누르면 기본값)"
+        ask_field "CTID" CTID
+        ask_field "디스크 GB" DISK
+        ask_field "CPU 코어" CORES
+        ask_field "RAM MB" RAM
+        ask_field "API 포트" FLLM_PORT
+    fi
+    rm -f "$temp_config"
+
+    # 폼에서 CTID를 비우면 다시 다음 빈 번호로
+    if [[ -z "$CTID" ]]; then
+        CTID=$(pvesh get /cluster/nextid 2>/dev/null || echo "201")
+        [[ "$CTID" =~ ^[0-9]+$ ]] || CTID="201"
+    fi
+
+    local v
+    for v in "$DISK" "$CORES" "$RAM" "$FLLM_PORT"; do
+        [[ "$v" =~ ^[0-9]+$ ]] || msg_error "숫자를 입력해야 합니다: '$v'"
+    done
+}
+
 run_host() {
     header_info
 
@@ -299,24 +371,7 @@ run_host() {
         [[ "$CTID" =~ ^[0-9]+$ ]] || CTID="201"
     fi
 
-    # ASK=1 이고 dialog가 있으면 대화형 설정 (community-scripts와 동일하게 dialog 사용)
-    if [[ "$ASK" -eq 1 ]] && command -v dialog &>/dev/null && [[ -t 1 ]]; then
-        local temp_config="/tmp/freellmapi.$$"
-        if ! dialog --backtitle "FreeLLMAPI Installer" --title " FreeLLMAPI 설치 " \
-            --form "LXC 컨테이너 설정을 입력하세요. 이미 있는 CTID면 설정만 적용합니다." 15 60 4 \
-            "CTID:" 1 1 "$CTID" 1 15 6 0 \
-            "Docker 저장소 디스크(GB):" 2 1 "$DISK" 2 30 6 0 \
-            "CPU 코어:" 3 1 "$CORES" 3 30 4 0 \
-            "RAM (MB):" 4 1 "$RAM" 4 30 6 0 \
-            "API 포트:" 5 1 "$FLLM_PORT" 5 30 6 0 \
-            2>"$temp_config"; then
-            echo "취소되었습니다."
-            exit 0
-        fi
-
-        IFS='/' read -r CTID DISK CORES RAM FLLM_PORT <"$temp_config"
-        rm -f "$temp_config"
-    fi
+    ask_settings
 
     # 그 번호가 다른 용도의 컨테이너면 다음 빈 번호를 쓴다 (community-scripts 규약:
     # "already in use. Using next available ID"). 이 스크립트로 만든 CT면
