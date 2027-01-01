@@ -17,7 +17,7 @@ PVE 호스트에서 실행하면 **LXC 컨테이너를 직접 만들고(whiptail
 ### 설치 (PVE 호스트 셸)
 
 ```bash
-bash -c "$(curl -fsSL https://jupsen.github.io/pve-scripts/pve-install-freellmapi.sh)"
+bash -c "$(curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-freellmapi.sh)"
 ```
 
 실행하면 로고와 버전(`v2027-01-02.12` 이후)이 출력되고, whiptail 화면이 순서대로 나옵니다:
@@ -83,16 +83,16 @@ pct exec 컨테이너ID -- cat /etc/freellmapi/key
 
 ```bash
 # 대화형으로 진행
-ASK=1 bash -c "$(curl -fsSL https://jupsen.github.io/pve-scripts/pve-install-freellmapi.sh)"
+ASK=1 bash -c "$(curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-freellmapi.sh)"
 
 # 전부 고정으로 무대화 설치
-CTID=101 CT_DISK=16 STORAGE=local-lvm bash -c "$(curl -fsSL https://jupsen.github.io/pve-scripts/pve-install-freellmapi.sh)"
+CTID=101 CT_DISK=16 STORAGE=local-lvm bash -c "$(curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-freellmapi.sh)"
 ```
 
 ### 이미 있는 LXC 안에서 설치만
 
 ```bash
-curl -fsSL https://jupsen.github.io/pve-scripts/pve-install-freellmapi.sh | bash -s -- --inside
+curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-freellmapi.sh | bash -s -- --inside
 ```
 
 Debian 12 기반 컨테이너(시스템d + apt)면 됩니다. 호스트 자동 감지 실패 시
@@ -122,7 +122,7 @@ README.md
 붙이세요:
 
 ```bash
-bash -c "$(curl -fsSL "https://jupsen.github.io/pve-scripts/pve-install-freellmapi.sh?v=$(date +%s%N)")"
+bash -c "$(curl -fsSL "https://jks8516.github.io/pve-scripts/pve-install-freellmapi.sh?v=$(date +%s%N)")"
 ```
 
 ## 라이선스
