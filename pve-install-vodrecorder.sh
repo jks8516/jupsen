@@ -151,7 +151,7 @@ host_mode() {
       --unprivileged 1 --features nesting=1 \
       --cores "$CORES" --memory "$MEMORY" --swap 512 \
       --net0 "name=eth0,bridge=$BRIDGE,ip=dhcp" \
-      --storage "$CT_STORAGE" --rootfs "size=${DISK_GB}G" \
+      --storage "$CT_STORAGE" --rootfs "${CT_STORAGE}:${DISK_GB}" \
       --onboot 1
     pct start "$VMID"
     info "네트워크 대기..."
