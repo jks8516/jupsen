@@ -19,7 +19,7 @@
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.9"
+readonly SCRIPT_VERSION="2027-01-02.10"
 
 # ==========================================
 # Colors & Messages (community-scripts 방식)
@@ -170,9 +170,9 @@ function next_free_ctid() {
     echo "$id"
 }
 
-# CT 루트 볼륨을 만들 스토리지와 --rootfs 인자를 자동 고른다.
+# CT 루트 볼륨을 만들 저장소를 자동 고른다.
 # 노드마다 저장소 이름이 다를 수 있어(local-lvm/local-zfs 등) 하드코딩하지 않는다.
-# 우선순위: LVM-thin > ZFS > dir > LVM(두께 타입은 용량 지정 불가라 볼륨명만)
+# 우선순위: LVM-thin > ZFS > dir/nfs > LVM
 # 1차로 pvesm(API)을 쓰지만 저장소 하나만 탐색 실패해도 출력이 비어버릴 수 있어,
 # 실패하면 정의 파일 /etc/pve/storage.cfg를 직접 파싱해 재시도한다.
 function parse_storage_cfg() {
@@ -189,12 +189,14 @@ function parse_storage_cfg() {
     ' /etc/pve/storage.cfg 2>/dev/null
 }
 
+# 저장소 이름만 ROOTFS_STORE에 담는다. pct에는 "--storage <이름> --rootfs <용량>G"로
+# 넘기는데, 이 형식만 dir/nfs에서도 합법이다(dir 저장소에 "nas:8G"는 볼륨명 파싱 오류).
 function pick_rootfs() {
     local name type dir_fallback="" lvm_fallback=""
 
     while read -r name type; do
         case "$type" in
-            lvmthin | zfs) ROOTFS="${name}:${DISK}G"; return 0 ;;
+            lvmthin | zfs) ROOTFS_STORE="$name"; return 0 ;;
             dir) [[ -z "$dir_fallback" ]] && dir_fallback="$name" ;;
             lvm) [[ -z "$lvm_fallback" ]] && lvm_fallback="$name" ;;
         esac
@@ -203,14 +205,14 @@ function pick_rootfs() {
     # pvesm이 아무것도 못 돌려줬으면 정의 파일을 직접 읽는다
     while read -r type name; do
         case "$type" in
-            lvmthin | zfs) ROOTFS="${name}:${DISK}G"; return 0 ;;
+            lvmthin | zfs) ROOTFS_STORE="$name"; return 0 ;;
             dir | nfs) [[ -z "$dir_fallback" ]] && dir_fallback="$name" ;;
             lvm) [[ -z "$lvm_fallback" ]] && lvm_fallback="$name" ;;
         esac
     done < <(parse_storage_cfg)
 
-    [[ -n "$dir_fallback" ]] && { ROOTFS="${dir_fallback}:${DISK}G"; return 0; }
-    [[ -n "$lvm_fallback" ]] && { ROOTFS="$lvm_fallback"; return 0; }
+    [[ -n "$dir_fallback" ]] && { ROOTFS_STORE="$dir_fallback"; return 0; }
+    [[ -n "$lvm_fallback" ]] && { ROOTFS_STORE="$lvm_fallback"; return 0; }
     return 1
 }
 
@@ -474,7 +476,7 @@ run_host() {
         fi
 
         # 루트 볼륨 저장소 자동 선택 (local-lvm 하드코딩 시 없는 노드에서 255로 실패)
-        ROOTFS=""
+        ROOTFS_STORE=""
         pick_rootfs || {
             echo -e "${CYAN}--- pvesm status 실제 출력 ---${RESET}"
             pvesm status 2>&1 | head -n 8
@@ -482,14 +484,15 @@ run_host() {
             grep -E '^[a-z]+: ' /etc/pve/storage.cfg 2>/dev/null || echo "(/etc/pve/storage.cfg 없음)"
             msg_error "CT 볼륨을 만들 저장소(content=images)가 없습니다. 위 출력 참고 후 GUI 저장소를 확인하세요"
         }
-        msg_info "루트 볼륨 저장소: ${ROOTFS%%:*} (${DISK}GB)"
+        msg_info "루트 볼륨 저장소: ${ROOTFS_STORE} (${DISK}GB)"
 
         # pct create는 호출자 umask로 템플릿을 추출한다. umask가 까다로운(027) 셸에서
         # 실행하면 컨테이너 /etc가 750이 되어 컨테이너 내부 apt가 깨진다.
         # 호출 동안만 022로 되돌린다 (community-scripts의 _pct_create와 동일).
         # || 로 rc를 받아야 set -e에 죽지 않고 create_log를 보여줄 수 있다.
         local opts=(--unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM"
-            --swap 512 --rootfs "$ROOTFS" --net0 name=eth0,bridge=vmbr0,ip=dhcp
+            --swap 512 --storage "$ROOTFS_STORE" --rootfs "${DISK}G"
+            --net0 name=eth0,bridge=vmbr0,ip=dhcp
             --description "FreeLLMAPI - OpenAI 호환 무료 LLM API 프록시" --onboot 1)
         local create_log="/tmp/freellmapi-create-$$.log"
         local prev rc
