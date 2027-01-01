@@ -1,203 +1,363 @@
 #!/usr/bin/env bash
 # ============================================================================
-#  VODRecorder 설치 스크립트 (Proxmox LXC용)
+#  VODRecorder 설치 스크립트 (Proxmox용)
 #  https://github.com/PCBiS/VODRecorder — 치지직·유튜브·씨미 녹화기
 #
-#  Debian 12/13 비특권 LXC 안에서 root로 실행합니다.
-#  Docker + Compose로 띄웁니다(허브 + 플랫폼 컨테이너, ghcr 공개 이미지).
+#  PVE 호스트에서 실행하면 LXC 생성부터 설치까지 한 번에 합니다.
+#  (Debian 13 컨테이너 생성 → 안에서 Docker/Compose 설치 → 허브+플랫폼 실행)
+#  이미 컨테이너가 있으면 설치/업데이트만 재실행합니다.
 #
-#  [LXC 준비 — PVE 호스트에서]
-#    pct create 200 local:vzt-template/debian-13-standard_13.x-1_amd64.tar.zst \
-#      --hostname vodrecorder --unprivileged 1 --features nesting=1 \
-#      --cores 2 --memory 2048 --swap 512 \
-#      --net0 name=eth0,bridge=vmbr0,ip=dhcp
-#    pct start 200
-#  (non_privileged + nesting=1 필수. feature 키는 keyctl 필요 없음)
+#  사용법:
+#    bash pve-install-vodrecorder.sh                     # CT 생성 + 허브+3플랫폼+채팅
+#    bash pve-install-vodrecorder.sh 210                 # CT ID 지정
+#    bash pve-install-vodrecorder.sh 210 --recreate-ct   # 기존 CT 파기 후 새로
+#    bash pve-install-vodrecorder.sh 210 --no-chat       # 채팅 작업기 제외
+#    bash pve-install-vodrecorder.sh --reencode          # + 재인코딩(로컬 빌드)
+#    bash pve-install-vodrecorder.sh --watch             # + 자동시청(실험적, Chrome 빌드)
+#    bash pve-install-vodrecorder.sh --skip-install      # CT 생성만
 #
-#  [설치 — LXC 안에서]
-#    curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-vodrecorder.sh | bash
-#    bash vodrecorder-lxc-install.sh                 # 기본: 허브+3플랫폼
-#    VODR_CHAT=1 bash vodrecorder-lxc-install.sh     # + 치지직 채팅 수집
-#    VODR_REENCODE=1 bash ...                        # + 재인코딩 작업기(로컬 빌드)
-#    VODR_WATCH=1 bash ...                           # + 자동 시청(통나무, Chrome 빌드)
+#  옵션:
+#    --ct-storage <저장소>  CT 저장소 (자동 탐지)
+#    --bridge <브리지>      네트워크 브리지 (기본: 기본게이트웨이 브리지)
+#    --cores <N>            코 수 (기본 2)
+#    --memory <MB>          메모리 (기본 2048)
+#    --disk <G>             디스크 GB (기본 16)
+#    --port <N>             허브 공개 포트 (기본 8080)
+#    --no-chat              치지직 채팅 작업기 제외 (기본 포함)
+#    --reencode             재인코딩 작업기 추가
+#    --watch                자동 시청 작업기 추가 (실험적)
+#    --skip-install         LXC 생성만 하고 설치 생략
+#    --recreate-ct          이미 있으면 파기 후 재생성
 #
-#  [환경변수]
-#    VODR_VERSION  설치 버전            (기본 0.5.1)
-#    VODR_DIR      설치 폴더            (기본 /opt/vodrecorder)
-#    VODR_BIND     웹 바인딩 주소       (기본 0.0.0.0, 내부망만 열려면 127.0.0.1)
-#    VODR_CHAT / VODR_REENCODE / VODR_WATCH   1이면 해당 확장 추가
+#  환경변수:
+#    VODR_CHAT=0|VODR_REENCODE=1|VODR_WATCH=1|VODR_PORT|VODR_VERSION|VODR_BRANCH
+#    VODR_CT_ID|VODR_CT_STORAGE|VODR_BRIDGE|VODR_CORES|VODR_MEMORY|VODR_DISK_GB
+#    VODR_SCRIPT_URL    LXC 안에서 받아올 이 스크립트 URL (기본: GitHub Pages)
 #
-#  같은 스크립트를 다시 돌리면 업그레이드/재적용이 됩니다:
-#    VODR_VERSION=0.5.2 bash vodrecorder-lxc-install.sh
-#  이후 관리:  vodrecorder status|logs|restart|stop|start
+#  참고: LXC 안에서 직접 실행해도 동작합니다(--inside 자동). 채팅 수집은
+#       'VODRecorder' 저장소 폴더를 읽어 로그로 남기므로 해당 폴더 접근이
+#       필요한 계정(기본: 스트리머 본인)의 세션 키가 있어야 합니다.
+#       자동 시청(--watch)은 Chrome 이미지를 빌드하며 무거워서 기본 제외.
 # ============================================================================
 set -euo pipefail
 
-VERSION="${VODR_VERSION:-0.5.1}"
-INSTALL_DIR="${VODR_DIR:-/opt/vodrecorder}"
-BIND_ADDR="${VODR_BIND:-0.0.0.0}"
-SRC_DIR="$INSTALL_DIR/src"
-ENABLE_CHAT="${VODR_CHAT:-0}"
-ENABLE_REENCODE="${VODR_REENCODE:-0}"
-ENABLE_WATCH="${VODR_WATCH:-0}"
+[[ $EUID -eq 0 ]] || { echo "root로 실행하세요 (curl ... | sudo bash)"; exit 1; }
 
-log()  { echo -e "\e[1;32m[vodr]\e[0m $*"; }
-warn() { echo -e "\e[1;33m[vodr]\e[0m $*"; }
-die()  { echo -e "\e[1;31m[vodr]\e[0m $*" >&2; exit 1; }
+# ── 설정 (CLI/환경변수) ─────────────────────────────────────────────────────
+VMID="${VODR_CT_ID:-}"
+CT_STORAGE="${VODR_CT_STORAGE:-}"
+BRIDGE="${VODR_BRIDGE:-}"
+CORES="${VODR_CORES:-2}"
+MEMORY="${VODR_MEMORY:-2048}"
+DISK_GB="${VODR_DISK_GB:-16}"
+PORT="${VODR_PORT:-8080}"
+VERSION="${VODR_VERSION:-latest}"
+BRANCH="${VODR_BRANCH:-main}"
+CHAT="${VODR_CHAT:-1}"
+REENCODE="${VODR_REENCODE:-0}"
+WATCH="${VODR_WATCH:-0}"
+RECREATE=0
+SKIP_INSTALL=0
+INSIDE=0
+URL_DEFAULT="https://jks8516.github.io/pve-scripts/pve-install-vodrecorder.sh"
+SCRIPT_URL="${VODR_SCRIPT_URL:-$URL_DEFAULT}"
 
-# ---------------------------------------------------------------- 사전 점검 -
-[ "$(id -u)" -eq 0 ] || die "root로 실행하세요 (LXC 안에서 sudo -i 후 실행)"
-grep -qi 'debian' /etc/os-release || die "Debian 12/13 LXC에서만 시험했습니다"
-ARCH="$(uname -m)"
-[ "$ARCH" = "x86_64" ] || warn "x86_64가 아닙니다($ARCH). 공개 이미지는 amd64이고, 자동 시청(--watch)은 amd64 전용입니다"
-
-# ------------------------------------------------------------ Docker 설치 --
-if ! command -v docker >/dev/null 2>&1; then
-    log "Docker 설치 중..."
-    apt-get update -qq
-    apt-get install -y -qq ca-certificates curl gnupg git openssl >/dev/null
-    curl -fsSL https://get.docker.com | sh >/dev/null 2>&1 || die "Docker 설치 실패"
-else
-    log "Docker 이미 설치됨: $(docker --version)"
-    apt-get update -qq
-    apt-get install -y -qq ca-certificates curl gnupg git openssl >/dev/null
-fi
-docker compose version >/dev/null 2>&1 || die "docker compose 플러그인이 없습니다"
-systemctl enable --now docker >/dev/null 2>&1 || true
-
-# compose가 tmpfs/read_only/seccomp를 쓰려면 문제가 없는지 한 번 확인
-if ! grep -q 'capabilities' /proc/self/status 2>/dev/null; then
-    warn "/proc/self/status에 capabilities가 없습니다. LXC 기능이 비정상일 수 있습니다(nesting=1 확인)"
-fi
-
-# ------------------------------------------------------------ 파일 배치 ----
-log "VODRecorder v$VERSION 소스 받기"
-mkdir -p "$INSTALL_DIR"
-if [ -d "$SRC_DIR/.git" ]; then
-    git -C "$SRC_DIR" fetch --depth 1 origin "refs/tags/v$VERSION:refs/tags/v$VERSION" 2>/dev/null \
-        || git -C "$SRC_DIR" fetch --tags --force
-    git -C "$SRC_DIR" checkout -q "v$VERSION"
-else
-    rm -rf "$SRC_DIR"
-    git clone --depth 1 --branch "v$VERSION" https://github.com/PCBiS/VODRecorder "$SRC_DIR"
-fi
-
-# compose 예시를 설치 폴더 루트에 둔다(상대 경로 ./vodrecorder, ./recordings를 씀)
-for f in compose.yaml compose.chat.yaml compose.reencode.yaml compose.watch.yaml Dockerfile.worker Dockerfile.ssalmuk Dockerfile.ssalmuk-proxy pyproject.toml README.md LICENSE THIRD_PARTY_NOTICES requirements.txt; do
-    [ -f "$SRC_DIR/$f" ] && cp -f "$SRC_DIR/$f" "$INSTALL_DIR/$f"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    [0-9]*)     VMID="$1"; shift ;;
+    --ct-storage) CT_STORAGE="$2"; shift 2 ;;
+    --bridge)   BRIDGE="$2"; shift 2 ;;
+    --cores)    CORES="$2"; shift 2 ;;
+    --memory)   MEMORY="$2"; shift 2 ;;
+    --disk)     DISK_GB="$2"; shift 2 ;;
+    --port)     PORT="$2"; shift 2 ;;
+    --no-chat)  CHAT=0; shift ;;
+    --reencode) REENCODE=1; shift ;;
+    --watch)    WATCH=1; shift ;;
+    --skip-install) SKIP_INSTALL=1; shift ;;
+    --recreate-ct) RECREATE=1; shift ;;
+    --inside)   INSIDE=1; shift ;;
+    *) echo "알 수 없는 옵션: $1"; exit 1 ;;
+  esac
 done
-[ -d "$INSTALL_DIR/seccomp" ] || cp -r "$SRC_DIR/seccomp" "$INSTALL_DIR/seccomp"
-[ -d "$INSTALL_DIR/vendor" ]  || cp -r "$SRC_DIR/vendor"  "$INSTALL_DIR/vendor" 2>/dev/null || true
-# 재인코딩/시청 작업기는 Dockerfile.worker 등이 "현재 폴더 = 저장소 루트"를 전제로 빌드한다.
-# 저장소 자체를 src에 두므로, 빌드는 src 폴더에서 하고 이미지 이름만 맞춘다(아래 up 단계 참조).
 
-# 웹 바인딩: 기본 compose는 127.0.0.1만 여는데, 컨테이너 안에서 쓰는 LXC라 내부망 기본 개방
-sed -i "s|\"127.0.0.1:8080:8080\"|\"${BIND_ADDR}:8080:8080\"|" "$INSTALL_DIR/compose.yaml"
-
-# ------------------------------------------------------------ 폴더와 권한 --
-log "데이터 폴더 만들기 (컨테이너 안 실행 사용자 = UID 10001)"
-mkdir -p "$INSTALL_DIR"/vodrecorder/data/{hub,chzzk,youtube,cime} \
-         "$INSTALL_DIR"/vodrecorder/logs/{hub,chzzk,youtube,cime} \
-         "$INSTALL_DIR"/recordings/{chzzk,youtube,cime}
-CHOWN_DIRS=("$INSTALL_DIR/vodrecorder" "$INSTALL_DIR/recordings")
-
-if [ "$ENABLE_CHAT" = "1" ]; then
-    mkdir -m 700 -p "$INSTALL_DIR/chatq" "$INSTALL_DIR/chat"
-    CHOWN_DIRS+=("$INSTALL_DIR/chatq" "$INSTALL_DIR/chat")
-fi
-if [ "$ENABLE_REENCODE" = "1" ]; then
-    mkdir -p "$INSTALL_DIR/reencode-queue" "$INSTALL_DIR/recordings/.reencode-staging"
-    CHOWN_DIRS+=("$INSTALL_DIR/reencode-queue")
-fi
-if [ "$ENABLE_WATCH" = "1" ]; then
-    [ "$ARCH" = "x86_64" ] || die "자동 시청(통나무)은 amd64 전용입니다"
-    mkdir -m 700 -p "$INSTALL_DIR/watchq" "$INSTALL_DIR/watch-data"
-    CHOWN_DIRS+=("$INSTALL_DIR/watchq" "$INSTALL_DIR/watch-data")
-fi
-for d in "${CHOWN_DIRS[@]}"; do chown -R 10001:10001 "$d"; done
-
-# ------------------------------------------------------------------ .env ---
-ENV_FILE="$INSTALL_DIR/.env"
-if [ ! -f "$ENV_FILE" ]; then
-    log ".env 생성 (허브↔플랫폼 공유 비밀)"
-    (umask 077; for p in CHZZK YOUTUBE CIME; do
-        echo "LINK_SECRET_$p=$(openssl rand -hex 32)"
-    done > "$ENV_FILE")
-else
-    log ".env 이미 존재 — 그대로 유지"
+# LXC 안에서 스스로 도는 경우(--inside)는 호스트 로직 건너뜀
+if [[ $INSIDE -eq 0 ]] && ! command -v pct &>/dev/null; then
+  echo "'pct'가 없습니다 — PVE 호스트에서 실행 중이 아닌 것 같습니다."
+  echo "LXC 안에서 직접 실행하는 경우: curl -fsSL $URL_DEFAULT | VODR_CHAT=$CHAT bash"
+  exit 1
 fi
 
-# ------------------------------------------------------ 활성 확장 목록 저장 -
-COMPOSE_FILES=(-f compose.yaml)
-BUILD_ARGS=()
-[ "$ENABLE_CHAT" = "1"    ] && COMPOSE_FILES+=(-f compose.chat.yaml)
-[ "$ENABLE_REENCODE" = "1" ] && COMPOSE_FILES+=(-f compose.reencode.yaml)
-[ "$ENABLE_WATCH" = "1"   ] && COMPOSE_FILES+=(-f compose.watch.yaml)
-printf '%s\n' "${COMPOSE_FILES[@]}" > "$INSTALL_DIR/.enabled"
+C_GREEN='\033[0;32m'; C_YELLOW='\033[1;33m'; C_BLUE='\033[0;34m'; C_RESET='\033[0m'
+ok()   { echo -e "${C_GREEN}[OK]${C_RESET} $*"; }
+warn() { echo -e "${C_YELLOW}[!]${C_RESET} $*"; }
+info() { echo -e "${C_BLUE}[*]${C_RESET} $*"; }
+section() { echo; echo -e "${C_BLUE}══ $* ══${C_RESET}"; }
 
-# --------------------------------------------------------------- 관리 래퍼 --
-cat > /usr/local/bin/vodrecorder <<'WRAP'
+# ============================================================================
+#  [호스트] LXC 생성 + 안에서 재실행
+# ============================================================================
+host_mode() {
+  local CT_NAME="vodrecorder"
+
+  section "VODRecorder — PVE 설치"
+  [[ -n "$VMID" ]] || { VMID=210; info "CT ID 미지정 → 기본 $VMID 사용 (첫 인자로 변경 가능)"; }
+
+  # CT ID 처리
+  if pct status "$VMID" &>/dev/null; then
+    if [[ $RECREATE -eq 1 ]]; then
+      warn "CT $VMID 존재 → --recreate-ct: 파기 후 재생성"
+      pct stop "$VMID" 2>/dev/null || true
+      sleep 2
+      pct destroy "$VMID" --purge 1
+    else
+      info "CT $VMID 이미 존재 → 설치/업데이트만 실행 (재생성은 --recreate-ct)"
+      SKIP_INSTALL=0
+    fi
+  else
+    section "LXC 생성 (CT $VMID)"
+    # 저장소 탐지
+    if [[ -z "$CT_STORAGE" ]]; then
+      for s in local-lvm local; do
+        if pvesm status -storage "$s" &>/dev/null; then CT_STORAGE="$s"; break; fi
+      done
+    fi
+    [[ -n "$CT_STORAGE" ]] || { echo "사용 가능한 저장소를 찾지 못했습니다 (--ct-storage 지정)"; exit 1; }
+    # Debian 템플릿 탐지(12/3 standard, 최신) — 없으면 pveam으로 receive
+    find_tpl() {
+      pvesm list "$CT_STORAGE" --content vztmpl 2>/dev/null \
+        | grep -oE "${CT_STORAGE}:vztmpl/[^[:space:]]*debian-1[23]-standard[^[:space:]]*" | sort | tail -1
+    }
+    local TPL_VOL
+    TPL_VOL=$(find_tpl || true)
+    if [[ -z "$TPL_VOL" ]]; then
+      info "Debian 템플릿 없음 — pveam에서 받아옵니다"
+      command -v pveam &>/dev/null || { echo "pveam 없음 — 수동으로 Debian 템플릿을 받아주세요"; exit 1; }
+      pveam update
+      local AVAIL
+      AVAIL=$(pveam available --section system | awk '$2 ~ /^debian-1[23]-standard/{v=$2} END{print v}')
+      [[ -n "$AVAIL" ]] || { echo "pveam 목록에 Debian 이미지가 없습니다"; exit 1; }
+      pveam download "$CT_STORAGE" "$AVAIL"
+      TPL_VOL=$(find_tpl || true)
+      [[ -n "$TPL_VOL" ]] || { echo "받은 템플릿 경로를 찾지 못했습니다: $AVAIL"; exit 1; }
+    fi
+    # 브리지 탐지
+    [[ -n "$BRIDGE" ]] || BRIDGE=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+    [[ -n "$BRIDGE" ]] || { echo "브리지를 찾지 못했습니다 (--bridge 지정)"; exit 1; }
+
+    info "ct $VMID 생성: 템플릿=$(basename "$TPL_VOL"), 저장소=$CT_STORAGE, 브리지=$BRIDGE, ${CORES}코어/${MEMORY}MB/${DISK_GB}G (비특권+nesting)"
+    pct create "$VMID" "$TPL_VOL" \
+      --hostname "$CT_NAME" \
+      --unprivileged 1 --features nesting=1 \
+      --cores "$CORES" --memory "$MEMORY" --swap 512 \
+      --net0 "name=eth0,bridge=$BRIDGE,ip=dhcp" \
+      --storage "$CT_STORAGE" --rootfs "size=${DISK_GB}G" \
+      --onboot 1
+    pct start "$VMID"
+    info "네트워크 대기..."
+    local i
+    for i in $(seq 1 30); do
+      pct exec "$VMID" -- bash -c 'ping -c1 -W2 1.1.1.1 &>/dev/null || getent hosts debian.org' &>/dev/null && break
+      sleep 2
+    done
+    [[ $i -le 30 ]] || { warn "LXC 네트워크 확인 실패 — 설치를 건너뜁니다. 확인 후 재실행하세요"; exit 1; }
+    ok "LXC $VMID 준비 완료"
+  fi
+
+  if [[ $SKIP_INSTALL -eq 1 ]]; then
+    echo
+    info "--skip-install: 설치 생략. 설치할 때 이 스크립트를 다시 실행하세요."
+    exit 0
+  fi
+
+  section "LXC 안에서 설치 실행"
+  local ENVSTR="VODR_CT_ID=$VMID VODR_CHAT=$CHAT VODR_REENCODE=$REENCODE VODR_WATCH=$WATCH VODR_PORT=$PORT VODR_VERSION=$VERSION VODR_BRANCH=$BRANCH VODR_SCRIPT_URL=$SCRIPT_URL"
+  # 이 스크립트 자체를 pipe로 넘기면 원격 URL 없이도 동작
+  if [[ -f "$0" && "$0" != "bash" ]]; then
+    pct exec "$VMID" -- env $ENVSTR bash -s -- --inside < "$0"
+  else
+    pct exec "$VMID" -- env $ENVSTR bash -c "curl -fsSL '$SCRIPT_URL' | bash -s -- --inside"
+  fi
+
+  local ip
+  ip=$(pct exec "$VMID" -- hostname -I 2>/dev/null | awk '{print $1}')
+  echo
+  ok "설치 완료"
+  echo
+  echo "  대시보드:    http://${ip:-<컨테이너 IP>}:$PORT"
+  echo "  설정 코드:   pct exec $VMID -- tail -40 /opt/vodrecorder/install.log"
+  echo
+  echo "  관리:        pct exec $VMID -- vodrecorder status   (restart/logs/update)"
+  echo "  LXC 관리:    pct start|stop|restart $VMID"
+}
+
+# ============================================================================
+#  [인사이드] Docker + 스택 설치 (LXC 안에서 root)
+# ============================================================================
+inside_mode() {
+  export DEBIAN_FRONTEND=noninteractive
+  BASE=/opt/vodrecorder
+
+  section "필수 도구"
+  apt-get update -qq
+  apt-get install -y -qq curl ca-certificates git jq openssl passwd >/dev/null
+
+  section "Docker + Compose 확인"
+  if ! command -v docker &>/dev/null; then
+    info "Docker CE 설치 중..."
+    curl -fsSL https://get.docker.com | bash
+  fi
+  systemctl enable --now docker >/dev/null 2>&1 || true
+  docker compose version >/dev/null 2>&1 || { echo "docker compose 플러그인이 없습니다"; exit 1; }
+  ok "Docker 준비됨"
+
+  section "VODRecorder 소스 준비 ($VERSION)"
+  mkdir -p "$BASE"
+  if [[ ! -d "$BASE/repo/.git" ]]; then
+    git clone --depth 1 --branch "$VERSION" "https://github.com/PCBiS/VODRecorder.git" "$BASE/repo"
+  else
+    cd "$BASE/repo"
+    git fetch --tags --depth 1 origin >/dev/null 2>&1 || true
+    git fetch --depth 1 origin "$BRANCH" >/dev/null 2>&1 || true
+  fi
+  cd "$BASE/repo"
+  if [[ "$VERSION" == "latest" ]]; then
+    VER_TAG=$(git tag --sort=-v:refname | head -1)
+    VER_TAG=${VER_TAG:-"$BRANCH"}
+  else
+    VER_TAG="$VERSION"
+  fi
+  git checkout -q "$VER_TAG" 2>/dev/null || git checkout -q "origin/$BRANCH"
+  ok "체크아웃: $VER_TAG"
+
+  # latest였고 훅에서 다시 확인할 수 있게 저장소 기본 브랜치로 리모트 남겨둠
+  REMOTE_DEFAULT=$(git remote show origin 2>/dev/null | sed -n 's/.*HEAD branch: //p')
+  REMOTE_DEFAULT=${REMOTE_DEFAULT:-"$BRANCH"}
+
+  section "폴더 + 권한 (컨테이너 UID 10001)"
+  PLATFORMS="chzzk youtube soop"
+  for p in $PLATFORMS; do
+    mkdir -p "$BASE/data/$p" "$BASE/tmp/$p"
+  done
+  [[ $CHAT -eq 1 ]] && { mkdir -p "$BASE/chatq" "$BASE/chat"; chmod 700 "$BASE/chatq" "$BASE/chat"; }
+  chown -R 10001:10001 "$BASE/data" "$BASE/tmp" "$BASE/chatq" "$BASE/chat" 2>/dev/null || true
+  ok "폴더 준비 완료"
+
+  section ".env — 시크릿 생성"
+  if [[ -f "$BASE/repo/.env" ]] && grep -q '^LINK_SECRET_KEY=' "$BASE/repo/.env" 2>/dev/null; then
+    ok "이미 .env 존재 → 유지"
+  else
+    umask 077
+    {
+      echo "LINK_SECRET_KEY=$(openssl rand -hex 32)"
+      echo "LINK_SECRET_FINGERPRINT=$(openssl rand -hex 16)"
+    } > "$BASE/repo/.env"
+    umask 022
+    ok ".env 생성"
+  fi
+
+  section "compose — 포트 열기"
+  COMPOSE="$BASE/repo/compose.yaml"
+  # 기본 127.0.0.1 바인딩(또는 열린 기본값 0.0.0.0:8080) → 지정한 포트로 개방
+  sed -i "s/\"127\.0\.0\.1:8080:8080\"/\"0.0.0.0:${PORT}:8080\"/; s/\"0\.0\.0\.0:8080:8080\"/\"0.0.0.0:${PORT}:8080\"/" "$COMPOSE"
+  grep -q "\"0.0.0.0:${PORT}:8080\"" "$COMPOSE" || \
+    warn "포트 바인딩 치환 실패 — compose.yaml의 hub 'ports'를 직접 확인하세요 (원하는 값: 0.0.0.0:${PORT}:8080)"
+
+  section "스택 구성 선택"
+  OV="-f compose.yaml"
+  [[ $CHAT -eq 1 ]]     && OV="$OV -f compose.chat.yaml"
+  [[ $REENCODE -eq 1 ]] && OV="$OV -f compose.reencode.yaml"
+  [[ $WATCH -eq 1 ]]    && OV="$OV -f compose.watch.yaml"
+  [[ $CHAT -eq 1 ]] && info "채팅 작업기 포함 — 녹화된 저장소 폴더의 채팅로그를 보관합니다 (허브에서 '채팅 수집' 토글 필요)"
+  [[ $WATCH -eq 1 ]] && warn "자동 시청 작업기 포함 — Chrome 이미지를 로컬 빌드합니다 (최초 수 분)"
+  [[ $REENCODE -eq 1 ]] && warn "재인코딩 작업기 포함 — 이미지에 빌드 단계가 있어 최초 수 분"
+  info "컨테이너: hub $PLATFORMS ($OV)"
+
+  section "컨테이너 이미지 자동 시작 (systemd 부트 훅)"
+  cat > /etc/apt/apt.conf.d/99vodrecorder-enable <<'APTCONF'
+DPkg::Post-Invoke {"test -x /usr/local/bin/vodrecorder && (/usr/local/bin/vodrecorder enable >/dev/null 2>&1 &) || true";};
+APTCONF
+  cat > /etc/cron.@hourly-vodrecorder <<'CRONPKG'
+#!/bin/sh
+command -v vodrecorder >/dev/null 2>&1 && vodrecorder enable >/dev/null 2>&1
+exit 0
+CRONPKG
+  chmod +x /etc/cron.@hourly-vodrecorder
+  ok "이미지 제거/커널 업그레이드 시 자동 복구 훅 설치"
+
+  section "실행 (허브 + 워커)"
+  export COMPOSE_PROJECT_NAME=vodrecorder
+  # shellcheck disable=SC2086
+  docker compose $OV pull
+  # shellcheck disable=SC2086
+  docker compose $OV up -d --build
+  ok "실행 중... (컨테이너 'hub'가 'setup required' 상태일 수 있음)"
+
+  section "vodrecorder 관리 커맨드 설치"
+  cat > /usr/local/bin/vodrecorder <<EOF
 #!/usr/bin/env bash
-# VODRecorder 관리: vodrecorder {status|logs|logs-hub|start|stop|restart|update}
-set -euo pipefail
-DIR="${VODR_DIR:-/opt/vodrecorder}"
-cd "$DIR"
-mapfile -t FILES < .enabled
-dc() { docker compose "${FILES[@]}" "$@"; }
-case "${1:-status}" in
-    status)  dc ps ;;
-    logs)    dc logs --tail=100 -f ;;
-    logs-hub)dc logs --tail=200 hub ;;
-    start)   dc up -d ;;
-    stop)    dc down ;;
-    restart) dc restart ;;
-    update)
-        V="${2:?예: vodrecorder update 0.5.2}"
-        git -C "$DIR/src" fetch --depth 1 origin "refs/tags/v${V}:refs/tags/v${V}" 2>/dev/null \
-            || git -C "$DIR/src" fetch --tags --force
-        git -C "$DIR/src" checkout -q "v${V}"
-        VODR_VERSION="$V" bash "$DIR/install.sh"
-        ;;
-    *) dc "$@" ;;
+# VODRecorder 관리 커맨드 (pve-install-vodrecorder.sh)
+BASE="$BASE"
+OV="$OV"
+export COMPOSE_PROJECT_NAME=vodrecorder
+case "\${1:-status}" in
+  enable)
+    # 이미지 풀/빌드 제거 복구: 볼륨·환경 그대로 재적용 (실행 중이 아니면 무시)
+    running=\$(cd "\$BASE/repo" && docker compose \$OV ps -q hub 2>/dev/null | wc -l)
+    [ "\$running" = "1" ] || exit 0
+    cd "\$BASE/repo" && docker compose \$OV up -d --remove-orphans >/dev/null 2>&1
+    exit 0 ;;
+  update)
+    cd "\$BASE/repo"
+    git fetch --tags --depth 1 origin >/dev/null 2>&1
+    git fetch --depth 1 origin $REMOTE_DEFAULT >/dev/null 2>&1
+    T=\$(git tag --sort=-v:refname | head -1)
+    [ -n "\$T" ] || T="origin/$REMOTE_DEFAULT"
+    git checkout -f "\$T" >/dev/null 2>&1
+    # 포트 바인딩 재적용 (업스트림이 127.0.0.1로 되돌릴 수 있음)
+    sed -i 's/- "127\\.0\\.0\\.1:8080:8080"/- "0.0.0.0:$PORT:8080"/' compose.yaml
+    sed -i 's/- "0\\.0\\.0\\.0:8080:8080"/- "0.0.0.0:$PORT:8080"/' compose.yaml
+    docker compose \$OV pull
+    docker compose \$OV up -d --build
+    echo "갱신 완료: \$T" ;;
+  *)
+    cd "\$BASE/repo" && docker compose \$OV \${1:-ps} \${2:-} ;;
 esac
-WRAP
-chmod +x /usr/local/bin/vodrecorder
-cp -f "$0" "$INSTALL_DIR/install.sh" 2>/dev/null || true
+EOF
+  chmod +x /usr/local/bin/vodrecorder
+  vodrecorder enable || true
+  ok "vodrecorder 설치: status|logs|restart|update|enable"
 
-# ---------------------------------------------------------------- 띄우기 --
-cd "$INSTALL_DIR"
-log "이미지 받기 및 컨테이너 시작"
-# 로컬 빌드 확장: 저장소 루트(src)에서 빌드하되 이미지를 compose가 기대하는 이름으로 만든다
-if [ "$ENABLE_REENCODE" = "1" ]; then
-    log "재인코딩 작업기 이미지 빌드"
-    docker build -f "$SRC_DIR/Dockerfile.worker" -t vodrecorder-reencode:local "$SRC_DIR" >/dev/null
-fi
-if [ "$ENABLE_WATCH" = "1" ]; then
-    log "자동 시청 작업기+프록시 이미지 빌드 (Chrome 포함, 몇 분 걸림)"
-    docker build -f "$SRC_DIR/Dockerfile.ssalmuk-proxy" -t vodrecorder-watch-proxy:local "$SRC_DIR" >/dev/null
-    docker build -f "$SRC_DIR/Dockerfile.ssalmuk" -t vodrecorder-watch:local \
-        --build-arg "REFRESH=$(date +%Y%m%d)" "$SRC_DIR" >/dev/null
-fi
-# compose의 build: 블록은 이미지를 그냥 통과시키므로 pull_policy: never와 함께 위 태그로 실행된다
-docker compose "${COMPOSE_FILES[@]}" up -d
+  section "설치 보고서"
+  sleep 8
+  local CODE
+  CODE=$(docker compose $OV logs hub 2>/dev/null | grep -oE 'Setup code: .*|[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5}' | head -1 || true)
+  cat > "$BASE/install.log" <<EOF
+=== VODRecorder 설치 보고서 ===
+버전:            $VER_TAG
+컨테이너:        hub $PLATFORMS$([[ $CHAT -eq 1 ]] && echo ' chat(worker)')$([[ $REENCODE -eq 1 ]] && echo ' reencode')$([[ $WATCH -eq 1 ]] && echo ' watch')
+데이터:          $BASE/data/{chzzk,youtube,soop} (채팅: $BASE/chat)
+대시보드:        http://$(hostname -I 2>/dev/null | awk '{print $1}'):$PORT
+EOF
+  if [[ -n "$CODE" ]]; then
+    echo "설정 코드:      ${CODE#Setup code: }" >> "$BASE/install.log"
+  else
+    echo "설정 코드:      확인 불가 — 허브 로그 참고" >> "$BASE/install.log"
+  fi
+  cat "$BASE/install.log"
 
-# --------------------------------------------------------- 설정 코드 안내 --
-log "허브 첫 로그 대기 중..."
-sleep 8
-CODES="$(docker compose "${COMPOSE_FILES[@]}" logs hub 2>/dev/null | grep -Ei '설정 코드|setup code|코드가' || true)"
-IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  echo
+  echo "┌──────────────────────────────────────────────────────────────────┐"
+  echo "│  다음 단계                                                          │"
+  echo "│  1. 위 대시보드 주소로 접속                                         │"
+  echo "│  2. 'Setup required' 표시 시 설정 코드로 최초 로그인                │"
+  echo "│     pct exec ${VMID:-<CT>} -- vodrecorder logs hub | grep -i setup   │"
+  echo "│  3. 설정 → 플랫폼에서 치지직/씨미 세션 키 등록                      │"
+  echo "│     (채팅 수집은 'VODRecorder' 폴더 소유 계정 기준으로 읽기)        │"
+  echo "│  4. 채널 등록 → 자동 녹화 시작                                      │"
+  echo "│                                                                     │"
+  echo "│  관리: vodrecorder status | logs hub | restart | update             │"
+  echo "└──────────────────────────────────────────────────────────────────┘"
+}
 
-echo
-echo "================================================================"
-echo "  VODRecorder v$VERSION 설치 완료"
-if [ "$BIND_ADDR" = "0.0.0.0" ]; then
-    echo "  웹 화면 : http://${IP}:8080   (모든 내부망 개방)"
-else
-    echo "  웹 화면 : http://127.0.0.1:8080 (이 컨테이너 안에서만. 리버스 프록시 사용 권장)"
-fi
-[ -n "$CODES" ] && { echo "  ----------------------------------------------------------------"; echo "$CODES"; echo "  (설정 코드는 위 허브 로그에 한 번 찍히고 다시 안 나옵니다)"; }
-echo "  ----------------------------------------------------------------"
-echo "  관리    : vodrecorder status | logs | logs-hub | restart | stop"
-echo "  데이터  : $INSTALL_DIR/recordings"
-echo "  업그레이드: 설치 폴더에서 VODR_VERSION=<새버전> bash install.sh"
-echo "================================================================"
+if [[ $INSIDE -eq 1 ]]; then inside_mode; else host_mode; fi

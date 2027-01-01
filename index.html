@@ -92,12 +92,12 @@ const SCRIPTS = [
   },
   {
     file: "pve-install-vodrecorder.sh",
-    name: "VODRecorder (LXC)",
-    desc: "치지직·유튜브·씨미 녹화/아카이빙 도구를 Docker로 설치 — Debian LXC 안에서 실행, 폴더·권한·.env 자동 생성, 채팅(VODR_CHAT=1)/재인코딩/자동 시청 선택, 포트 8080",
+    name: "VODRecorder (Proxmox)",
+    desc: "치지직·유튜브·씨미 녹화/아카이빙 — 호스트에서 실행하면 LXC 자동 생성(비특권+nesting) 후 Docker 스택 설치, 채팅 수집 기본 포함, 재실행 시 업데이트만, 포트 8080",
     repo: "https://github.com/PCBiS/VODRecorder",
     usage: [
-      { label: "Debian LXC 안에서 (root로 실행)", cmd: 'curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-vodrecorder.sh | bash' },
-      { label: "치지직 채팅 수집 포함", cmd: 'curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-vodrecorder.sh | VODR_CHAT=1 bash' },
+      { label: "PVE 호스트에서 (LXC 생성 + 허브+채팅 설치)", cmd: 'curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-vodrecorder.sh | sudo bash' },
+      { label: "CT ID 지정 + 재생성", cmd: 'curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-vodrecorder.sh | sudo bash -s -- 210 --recreate-ct' },
     ],
   },
   {
