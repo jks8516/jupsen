@@ -19,7 +19,7 @@
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.17"
+readonly SCRIPT_VERSION="2027-01-02.18"
 
 # ==========================================
 # Colors & Messages (community-scripts 방식)
@@ -314,24 +314,26 @@ https://download.docker.com/linux/debian bookworm stable" \
         msg_error "컨테이너에 cgroup v2가 없습니다. CT 옵션에 nesting=1 (unprivileged) 인지 확인하세요"
     fi
 
-    # API 키 파일: 컨테이너에 이미 있으면 재사용, 없으면 새로 생성
-    msg_info "API 키 준비 중"
+    # 암호화 키 파일 (ENCRYPTION_KEY): 이미 있으면 재사용, 없으면 새로 생성
+    msg_info "암호화 키 준비 중"
     local key=""
     if [[ -n "$FLLM_KEYFILE" && -s "$FLLM_KEYFILE" ]]; then
         key=$(head -c 64 "$FLLM_KEYFILE")
-        msg_ok "기존 API 키 재사용 ($(basename "$FLLM_KEYFILE"))"
+        msg_ok "기존 암호화 키 재사용 ($(basename "$FLLM_KEYFILE"))"
     elif [[ -f /etc/freellmapi/apikey && -s /etc/freellmapi/apikey ]]; then
         key=$(head -c 64 /etc/freellmapi/apikey)
-        msg_ok "기존 API 키 재사용 (/etc/freellmapi/apikey)"
+        msg_ok "기존 암호화 키 재사용 (/etc/freellmapi/apikey)"
     else
         key=$(openssl rand -hex 32)
         install -d -m 700 /etc/freellmapi
         echo -n "$key" >/etc/freellmapi/apikey
         chmod 600 /etc/freellmapi/apikey
-        msg_ok "새 API 키 생성"
+        msg_ok "새 암호화 키 생성"
     fi
 
     # 컨테이너 구동 (기존 것이 있으면 이미지/설정만 갱신하고 재작성)
+    # 사양: 게이트웨이는 컨테이너 내부 3001 포트, ENCRYPTION_KEY(64-hex) 필수,
+    # 데이터는 명명 볼륨 freellmapi-data:/app/server/data (재설치 시 보존)
     msg_info "FreeLLMAPI 컨테이너 시작 중"
     if docker inspect freellmapi &>/dev/null; then
         docker rm -f freellmapi &>/dev/null
@@ -340,40 +342,45 @@ https://download.docker.com/linux/debian bookworm stable" \
     docker run -d \
         --name freellmapi \
         --restart unless-stopped \
-        -p "${FLLM_PORT}:8000" \
-        -e FLLM_KEY="$key" \
-        -e FLLM_PORT=8000 \
+        -p "${FLLM_PORT}:3001" \
+        -v freellmapi-data:/app/server/data \
+        -e ENCRYPTION_KEY="$key" \
+        -e NODE_ENV=production \
+        -e PORT=3001 \
+        -e HOST_BIND=0.0.0.0 \
+        -e FREELLMAPI_HOST_BIND=0.0.0.0 \
         -e TZ=Asia/Seoul \
-        --health-cmd 'wget -q --spider http://127.0.0.1:8000/v1/models || exit 1' \
+        --health-cmd 'node -e "fetch(\"http://127.0.0.1:3001/api/ping\").then((r)=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1));"' \
         --health-interval 30s \
         --health-timeout 5s \
         --health-retries 3 \
         ghcr.io/tashfeenahmed/freellmapi:latest &>/dev/null
     msg_ok "컨테이너 시작"
 
-    # 헬스체크: /v1/models는 키가 없으면 401을 줄 수 있으므로 응답 자체가 오면
-    # 기동한 것으로 본다. 이후 키를 실어서 실제 인증 통과 여부를 확인한다.
+    # 헬스체크: /api/ping 은 인증이 없다 (60초 대기)
     msg_info "헬스체크 대기 중"
-    local ok=0 code=""
+    local ok=0
     for _ in $(seq 1 30); do
-        code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' \
-            "http://127.0.0.1:${FLLM_PORT}/v1/models" 2>/dev/null || true)
-        if [[ -n "$code" && "$code" != 000 ]]; then
+        if curl -fsS -m 3 "http://127.0.0.1:${FLLM_PORT}/api/ping" &>/dev/null; then
             ok=1
             break
         fi
         sleep 2
     done
-    if [[ $ok -eq 1 ]] && curl -sf "http://127.0.0.1:${FLLM_PORT}/v1/models" \
-        -H "Authorization: Bearer $key" &>/dev/null; then
-        msg_ok "헬스체크 통과 (인증 포함)"
-    elif [[ $ok -eq 1 ]]; then
-        msg_ok "컨테이너 응답 확인 (HTTP $code)"
+    if [[ $ok -eq 1 ]]; then
+        msg_ok "헬스체크 통과 (/api/ping)"
     else
         echo -e "${CYAN}--- docker ps / 로그 마지막 20행 ---${RESET}"
         docker ps -a --filter name=freellmapi 2>&1 | head -n 5
         docker logs --tail 20 freellmapi 2>&1 | tail -n 20
         msg_error "컨테이너가 응답하지 않습니다 (위 로그 참고)"
+    fi
+
+    # 최초 접속 설정 코드 (LAN 공개 설치라면 대시보드가 1회성 코드를 요구)
+    local setup_code=""
+    if [[ $ok -eq 1 ]]; then
+        sleep 2
+        setup_code=$(docker logs freellmapi 2>&1 | grep -oiE 'setup code[^0-9a-z]*([0-9a-z-]{4,})' | tail -n 1 | grep -oE '[0-9a-z-]{4,}$' || true)
     fi
 
     # cron: 재부팅 후에도 자동 시작되도록 (restart: unless-stopped 보조)
@@ -387,17 +394,23 @@ https://download.docker.com/linux/debian bookworm stable" \
     ip=$(hostname -I | awk '{print $1}')
     echo ""
     echo -e "${GREEN}FreeLLMAPI 설치 완료!${RESET}"
-    echo -e "  ${YELLOW}Base URL :${RESET} http://${ip}:${FLLM_PORT}/v1"
-    echo -e "  ${YELLOW}API Key  :${RESET} ${key}"
+    echo -e "  ${YELLOW}대시보드:${RESET}  http://${ip}:${FLLM_PORT}"
+    echo -e "  ${YELLOW}Base URL :${RESET}  http://${ip}:${FLLM_PORT}/v1"
+    if [[ -n "$setup_code" ]]; then
+        echo -e "  ${YELLOW}설정 코드:${RESET}  ${setup_code} ${CYAN}(최초 접속 1회용)${RESET}"
+    else
+        echo -e "  ${CYAN}설정 코드가 필요하면: docker logs freellmapi | grep -i code${RESET}"
+    fi
     echo ""
-    echo -e "  ${YELLOW}테스트:${RESET} curl http://${ip}:${FLLM_PORT}/v1/models -H \"Authorization: Bearer ${key}\""
+    echo -e "  ${CYAN}최초 접속 시 계정을 만들고 Keys 페이지에서 통합 API 키를 발급받으세요.${RESET}"
+    echo -e "  ${CYAN}그 키로 테스트: curl http://${ip}:${FLLM_PORT}/v1/models -H 'Authorization: Bearer <키>'${RESET}"
     echo -e "  ${YELLOW}로그:${RESET}   docker logs -f freellmapi"
     echo ""
     echo -e "${YELLOW}OpenClaw 예시 (openclaw.json models.providers.freellmapi):${RESET}"
     cat <<EOF
   {
     "baseUrl": "http://${ip}:${FLLM_PORT}/v1",
-    "apiKey": "${key}",
+    "apiKey": "<Keys 페이지에서 발급한 통합 키>",
     "api": "openai-completions",
     "models": []
   }
