@@ -19,7 +19,7 @@
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.5"
+readonly SCRIPT_VERSION="2027-01-02.6"
 
 # ==========================================
 # Colors & Messages (community-scripts 방식)
@@ -318,7 +318,7 @@ function ask_field_ui() {
     local ui="$1" prompt="$2" varname="$3" cur ans
     cur="${!varname}"
     if ! ans=$("$ui" --backtitle "FreeLLMAPI Installer v${SCRIPT_VERSION}" \
-        --title " FreeLLMAPI 설정 " --inputbox "$prompt" 10 60 "$cur" 3>&1 1>&2 2>&3); then
+        --title " FreeLLMAPI Setup " --inputbox "$prompt" 10 60 "$cur" 3>&1 1>&2 2>&3); then
         echo "취소되었습니다."
         exit 0
     fi
@@ -335,18 +335,19 @@ function ask_settings() {
     if [[ -z "$ui" ]] && command -v dialog &>/dev/null; then ui="dialog"; fi
 
     if [[ -n "$ui" ]]; then
-        # 공식 스크립트(menu.func)와 동일하게 --yesno로 시작하고 --inputbox로 받는다.
-        # (공식은 --form을 쓰지 않는다. whiptail/dialog 모두 --inputbox 문법이 같다.)
+        # whiptail(newt)은 로케일이 UTF-8이 아니면 한글을 <XX>로 렌더한다.
+        # 이 때문에 community-scripts도 다이얼로그 문구를 전부 영어로 쓴다.
+        # 콘솔 출력(msg_info 등)은 셸이 직접 출력하므로 한글을 유지한다.
         if ! "$ui" --backtitle "FreeLLMAPI Installer v${SCRIPT_VERSION}" \
-            --title " FreeLLMAPI 설정 " \
-            --yesno "컨테이너 설정을 직접 지정하시겠습니까?\n\n아니오를 누르면 기본값으로 설치합니다." 10 60; then
+            --title " FreeLLMAPI Setup " \
+            --yesno "Do you wish to set the container settings manually?\n\nSelect No to install with defaults." 10 60; then
             return 0
         fi
-        ask_field_ui "$ui" "LXC 컨테이너 ID\n(이미 있는 CTID이면 그 컨테이너에 설정만 적용)" CTID
-        ask_field_ui "$ui" "rootfs 디스크 용량 (GB)" DISK
-        ask_field_ui "$ui" "CPU 코어 수" CORES
+        ask_field_ui "$ui" "LXC Container ID\n(enter an existing CTID to re-apply settings to it)" CTID
+        ask_field_ui "$ui" "rootfs disk size (GB)" DISK
+        ask_field_ui "$ui" "CPU cores" CORES
         ask_field_ui "$ui" "RAM (MB)" RAM
-        ask_field_ui "$ui" "FreeLLMAPI API 포트" FLLM_PORT
+        ask_field_ui "$ui" "FreeLLMAPI API port" FLLM_PORT
     else
         echo ""
         msg_info "whiptail/dialog이 없어 텍스트로 설정을 묻습니다 (Enter만 누르면 기본값)"
