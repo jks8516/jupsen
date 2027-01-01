@@ -19,7 +19,7 @@
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.14"
+readonly SCRIPT_VERSION="2027-01-02.15"
 
 # ==========================================
 # Colors & Messages (community-scripts 방식)
@@ -282,7 +282,25 @@ https://download.docker.com/linux/debian bookworm stable" \
     apt-get update &>/dev/null
     apt-get install -y docker-ce docker-ce-cli containerd.io \
         docker-compose-plugin docker-buildx-plugin &>/dev/null
-    systemctl enable --now docker
+
+    # NFS-backed rootfs에서는 overlay2가 동작하지 않는다 (docker 미지원 backing fs).
+    # 그런 저장소(dir/NFS)에 놓인 CT는 vfs 드라이버로 시작한다.
+    local docker_fs
+    docker_fs=$(stat -f -c %T /var/lib/docker 2>/dev/null || stat -f -c %T /)
+    if [[ "$docker_fs" == nfs* ]]; then
+        msg_info "NFS 루트 볼륨 감지: Docker 저장소 드라이버 vfs로 설정"
+        mkdir -p /etc/docker
+        printf '{ "storage-driver": "vfs" }\n' >/etc/docker/daemon.json
+    fi
+    if ! systemctl enable --now docker; then
+        msg_info "Docker 시작 실패 — vfs 드라이버로 재시도"
+        mkdir -p /etc/docker
+        printf '{ "storage-driver": "vfs" }\n' >/etc/docker/daemon.json
+        systemctl restart docker || {
+            journalctl -u docker --no-pager | tail -n 20
+            msg_error "Docker 서비스 시작 실패 (위 journal 로그 참고)"
+        }
+    fi
     msg_ok "Docker CE"
 
     # Docker-in-LXC용 cgroup v2 확인 (community-scripts docker 스크립트와 동일한 요구사항)
@@ -601,7 +619,7 @@ run_host() {
 
     # 스스로 컨테이너 안에서 다시 실행
     echo ""
-    echo "  ${YELLOW}설치를 컨테이너 안에서 계속합니다...${RESET}"
+    echo -e "  ${YELLOW}설치를 컨테이너 안에서 계속합니다...${RESET}"
     echo ""
     # bash -c "$(wget ...)" 로 실행된 경우 $0 이 파일이 아니므로 원본 URL에서 받아온다.
     # 스크립트가 깨진 채로 재다운로드되면(캐시/전처리) pct exec 안에서 의미불명
