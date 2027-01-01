@@ -90,6 +90,26 @@ const SCRIPTS = [
     desc: "FreeLLMAPI(87개 무료 LLM을 하나의 OpenAI 호환 엔드포인트로)를 LXC(Debian 12) + Docker로 설치 — 통합 키/폴백 라우팅 대시보드, 포트 3001",
     repo: "https://github.com/tashfeenahmed/freellmapi",
   },
+  {
+    file: "pve-install-vodrecorder.sh",
+    name: "VODRecorder (LXC)",
+    desc: "치지직·유튜브·씨미 녹화/아카이빙 도구를 Docker로 설치 — Debian LXC 안에서 실행, 폴더·권한·.env 자동 생성, 채팅(VODR_CHAT=1)/재인코딩/자동 시청 선택, 포트 8080",
+    repo: "https://github.com/PCBiS/VODRecorder",
+    usage: [
+      { label: "Debian LXC 안에서 (root로 실행)", cmd: 'curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-vodrecorder.sh | bash' },
+      { label: "치지직 채팅 수집 포함", cmd: 'curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-vodrecorder.sh | VODR_CHAT=1 bash' },
+    ],
+  },
+  {
+    file: "syno-install-vodrecorder.sh",
+    name: "VODRecorder (시놀로지 DSM)",
+    desc: "VODRecorder를 시놀 Container Manager에 설치 — SSH로 실행, compose·폴더·UID 10001 권한·.env 자동, 채팅(VODR_CHAT=1) 지원, 자동 시청 미지원(Docker 버전), 포트 8080",
+    repo: "https://github.com/PCBiS/VODRecorder",
+    usage: [
+      { label: "DSM SSH에서 (sudo)", cmd: 'curl -fsSL https://jks8516.github.io/pve-scripts/syno-install-vodrecorder.sh | sudo bash' },
+      { label: "치지직 채팅 수집 포함", cmd: 'curl -fsSL https://jks8516.github.io/pve-scripts/syno-install-vodrecorder.sh | sudo VODR_CHAT=1 bash' },
+    ],
+  },
 ];
 
 // Pages 배포 위치 기준 URL (로컬에서 열 때도 동작)
@@ -103,29 +123,24 @@ SCRIPTS.forEach((s, i) => {
   const hostInstall = `SCRIPT_URL="${url}" \\\nbash -c "$(curl -fsSL ${url})"`;
   const askInstall = `ASK=1 bash -c "$(curl -fsSL ${url})"`;
   const insideInstall = `curl -fsSL ${url} | bash -s -- --inside`;
+  // 항목에 usage가 있으면 기본 3종 대신 그 목록으로 명령 상자를 그린다
+  const boxes = s.usage || [
+    { label: "Proxmox 호스트에서 (LXC 생성 + 설치)", cmd: hostInstall },
+    { label: "대화형 설정 후 설치 (VMID·저장소·사양 등을 물어서 진행)", cmd: askInstall },
+    { label: "이미 있는 LXC 안에서 (설치만)", cmd: insideInstall },
+  ];
+  const boxHtml = boxes.map((b, j) => `
+    <div class="cmdlabel">${esc(b.label)}</div>
+    <div class="cmdbox">
+      <pre id="cmd-${i}-${j}">${esc(b.cmd)}</pre>
+      <button class="copy" data-target="cmd-${i}-${j}">복사</button>
+    </div>`).join("");
   const el = document.createElement("div");
   el.className = "card";
   el.innerHTML = `
     <h2>${esc(s.name)}</h2>
     <div class="desc">${esc(s.desc)} · <a href="${esc(s.repo)}" target="_blank" rel="noopener" style="color:var(--accent)">원본 프로젝트</a></div>
-
-    <div class="cmdlabel">Proxmox 호스트에서 (LXC 생성 + 설치)</div>
-    <div class="cmdbox">
-      <pre id="host-${i}">${esc(hostInstall)}</pre>
-      <button class="copy" data-target="host-${i}">복사</button>
-    </div>
-
-    <div class="cmdlabel">대화형 설정 후 설치 (VMID·저장소·사양 등을 물어서 진행)</div>
-    <div class="cmdbox">
-      <pre id="ask-${i}">${esc(askInstall)}</pre>
-      <button class="copy" data-target="ask-${i}">복사</button>
-    </div>
-
-    <div class="cmdlabel">이미 있는 LXC 안에서 (설치만)</div>
-    <div class="cmdbox">
-      <pre id="inside-${i}">${esc(insideInstall)}</pre>
-      <button class="copy" data-target="inside-${i}">복사</button>
-    </div>
+    ${boxHtml}
 
     <details>
       <summary>스크립트 내용 보기 / 복사</summary>
