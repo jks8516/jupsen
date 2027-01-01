@@ -19,7 +19,7 @@
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.7"
+readonly SCRIPT_VERSION="2027-01-02.8"
 
 # ==========================================
 # Colors & Messages (community-scripts 방식)
