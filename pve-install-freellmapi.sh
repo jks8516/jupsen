@@ -19,12 +19,11 @@
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.13"
+readonly SCRIPT_VERSION="2027-01-02.14"
 
 # ==========================================
 # Colors & Messages (community-scripts 방식)
 # ==========================================
-readonly STD="&>/dev/null"
 readonly CLEAR_LINE='\r\033[K'
 RED="\e[31m"; GREEN="\e[32m"; YELLOW="\e[33m"; RESET="\e[0m"
 SPIN_PID=""
@@ -264,12 +263,12 @@ run_inside() {
     # update_os 상당
     msg_info "패키지 목록 갱신 중"
     export DEBIAN_FRONTEND=noninteractive
-    apt-get $STD update
-    apt-get $STD dist-upgrade -y -o Dpkg::Options::="--force-confold"
+    apt-get update &>/dev/null
+    apt-get dist-upgrade -y -o Dpkg::Options::="--force-confold" &>/dev/null
     msg_ok "시스템 갱신"
 
     msg_info "필수 패키지 설치 중"
-    apt-get $STD install -y ca-certificates curl gnupg cron openssl iputils-ping
+    apt-get install -y ca-certificates curl gnupg cron openssl iputils-ping &>/dev/null
     msg_ok "필수 패키지"
 
     # setup_docker 상당: Docker CE 저장소 + compose 플러그인
@@ -280,9 +279,9 @@ run_inside() {
     echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] \
 https://download.docker.com/linux/debian bookworm stable" \
         >/etc/apt/sources.list.d/docker.list
-    apt-get $STD update
-    apt-get $STD install -y docker-ce docker-ce-cli containerd.io \
-        docker-compose-plugin docker-buildx-plugin
+    apt-get update &>/dev/null
+    apt-get install -y docker-ce docker-ce-cli containerd.io \
+        docker-compose-plugin docker-buildx-plugin &>/dev/null
     systemctl enable --now docker
     msg_ok "Docker CE"
 
