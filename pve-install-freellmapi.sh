@@ -15,7 +15,7 @@
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.2"
+readonly SCRIPT_VERSION="2027-01-02.3"
 
 # ==========================================
 # Colors & Messages (community-scripts 방식)
@@ -68,6 +68,15 @@ function msg_ok() {
     echo -e "${CLEAR_LINE}${GREEN} ✔ $1 완료${RESET}"
 }
 
+function msg_warn() {
+    if [[ -n "$SPIN_PID" ]]; then
+        kill "$SPIN_PID" 2>/dev/null || true
+        wait "$SPIN_PID" 2>/dev/null || true
+        SPIN_PID=""
+    fi
+    echo -e "${CLEAR_LINE}${YELLOW} ⚠ $1${RESET}"
+}
+
 function msg_error() {
     ERROR_SHOWN=1
     echo -e "${RED}✖ Error: $1${RESET}"
@@ -91,8 +100,7 @@ EOF
 # 인자 파싱 (--inside: 컨테이너 내부 재주입용)
 # ==========================================
 INSIDE=0
-CTID="201"
-CTID_SET=0
+CTID=""
 DISK="8"
 CORES="2"
 RAM="2048"
@@ -107,12 +115,12 @@ while [[ $# -gt 0 ]]; do
         --keyfile) FLLM_KEYFILE="$2"; shift ;;
         --yes) ASK=0 ;;
         --port=*) FLLM_PORT="${1#*=}" ;;
-        *) CTID="$1"; CTID_SET=1 ;;
+        *) CTID="$1" ;;
     esac
     shift
 done
 
-if [[ ! "$CTID" =~ ^[0-9]+$ ]]; then
+if [[ -n "$CTID" && ! "$CTID" =~ ^[0-9]+$ ]]; then
     msg_error "CTID는 숫자여야 합니다: '$CTID'"
 fi
 
@@ -284,6 +292,13 @@ run_host() {
         exit 0
     fi
 
+    # 기본 CTID는 클러스터 전 기준 다음 빈 번호 (community-scripts와 동일).
+    # pvesh는 공유되는 /etc/pve를 보므로 다른 노드의 CT/VM까지 피한다.
+    if [[ -z "$CTID" ]]; then
+        CTID=$(pvesh get /cluster/nextid 2>/dev/null || echo "201")
+        [[ "$CTID" =~ ^[0-9]+$ ]] || CTID="201"
+    fi
+
     # ASK=1 이고 dialog가 있으면 대화형 설정 (community-scripts와 동일하게 dialog 사용)
     if [[ "$ASK" -eq 1 ]] && command -v dialog &>/dev/null && [[ -t 1 ]]; then
         local temp_config="/tmp/freellmapi.$$"
@@ -303,12 +318,13 @@ run_host() {
         rm -f "$temp_config"
     fi
 
-    # 기본 CTID가 다른 용도의 컨테이너와 충돌하면 자동으로 빈 번호를 고른다.
-    # (이 스크립트로 만든 CT면 재실행으로 보고 그대로 재사용)
-    if ct_exists "$CTID" && ! is_freellmapi_ct "$CTID" && [[ "$CTID_SET" -eq 0 ]]; then
+    # 그 번호가 다른 용도의 컨테이너면 다음 빈 번호를 쓴다 (community-scripts 규약:
+    # "already in use. Using next available ID"). 이 스크립트로 만든 CT면
+    # 재실행으로 보고 그대로 재사용한다.
+    if ct_exists "$CTID" && ! is_freellmapi_ct "$CTID"; then
         local new_id
         new_id=$(next_free_ctid "$((CTID + 1))")
-        echo -e "  ${YELLOW}CT $CTID 은 다른 용도의 컨테이너입니다. 빈 번호 ${new_id} 을(를) 사용합니다.${RESET}"
+        msg_warn "CT $CTID 은(는) 이미 사용 중입니다. 빈 번호 ${new_id} 을(를) 사용합니다"
         CTID="$new_id"
     fi
 
@@ -338,16 +354,38 @@ run_host() {
             msg_error "Debian 12 템플릿이 없습니다: pveam update 후 다시 실행하세요"
         fi
 
-        pct create "$CTID" "local:vztmpl/${template}" \
-            --unprivileged 1 \
-            --features nesting=1 \
-            --cores "$CORES" \
-            --memory "$RAM" \
-            --swap 512 \
-            --rootfs "local-lvm:${DISK}G" \
-            --net0 name=eth0,bridge=vmbr0,ip=dhcp \
-            --description "FreeLLMAPI - OpenAI 호환 무료 LLM API 프록시" \
-            --onboot 1
+        # pct create는 호출자 umask로 템플릿을 추출한다. umask가 까다로운(027) 셸에서
+        # 실행하면 컨테이너 /etc가 750이 되어 컨테이너 내부 apt가 깨진다.
+        # 호출 동안만 022로 되돌린다 (community-scripts의 _pct_create와 동일).
+        local opts=(--unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM"
+            --swap 512 --rootfs "local-lvm:${DISK}G" --net0 name=eth0,bridge=vmbr0,ip=dhcp
+            --description "FreeLLMAPI - OpenAI 호환 무료 LLM API 프록시" --onboot 1)
+        local create_log="/tmp/freellmapi-create-$$.log"
+        local prev rc
+        prev=$(umask)
+        umask 022
+        pct create "$CTID" "local:vztmpl/${template}" "${opts[@]}" >"$create_log" 2>&1
+        rc=$?
+        umask "$prev"
+        if [[ $rc -ne 0 ]]; then
+            if grep -qiE 'already exists|already in use' "$create_log"; then
+                # 생성하는 사이에 다른 프로세스가 번호를 채운 경우(TOCTOU) → 빈 번호로 1회 재시도
+                local old_ctid="$CTID"
+                CTID=$(next_free_ctid "$((CTID + 1))")
+                msg_warn "CT $old_ctid 를 다른 프로세스가 선점했습니다. CT $CTID 으로 재시도"
+                umask 022
+                pct create "$CTID" "local:vztmpl/${template}" "${opts[@]}" >"$create_log" 2>&1
+                rc=$?
+                umask "$prev"
+                [[ $rc -ne 0 ]] && {
+                    cat "$create_log"
+                    msg_error "컨테이너 생성 실패 (CT $CTID)"
+                }
+            else
+                cat "$create_log"
+                msg_error "LXC 컨테이너 생성 실패"
+            fi
+        fi
         msg_ok "LXC 컨테이너 생성"
     else
         echo -e "  ${YELLOW}이미 컨테이너 CT $CTID 가 존재합니다. 설정을 적용합니다.${RESET}"
