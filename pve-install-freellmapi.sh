@@ -19,7 +19,7 @@
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.18"
+readonly SCRIPT_VERSION="2027-01-02.19"
 
 # ==========================================
 # Colors & Messages (community-scripts 방식)
@@ -376,11 +376,16 @@ https://download.docker.com/linux/debian bookworm stable" \
         msg_error "컨테이너가 응답하지 않습니다 (위 로그 참고)"
     fi
 
-    # 최초 접속 설정 코드 (LAN 공개 설치라면 대시보드가 1회성 코드를 요구)
+    # 최초 접속 설정 코드: 서버가 부팅 시 "First-run setup code: <code>" 형태로
+    # 로그에 찍는다 (매 부팅 새로 생성, 계정 생성 후 소멸). 대소문자 무관 파싱.
     local setup_code=""
     if [[ $ok -eq 1 ]]; then
-        sleep 2
-        setup_code=$(docker logs freellmapi 2>&1 | grep -oiE 'setup code[^0-9a-z]*([0-9a-z-]{4,})' | tail -n 1 | grep -oE '[0-9a-z-]{4,}$' || true)
+        for _ in $(seq 1 10); do
+            setup_code=$(docker logs freellmapi 2>&1 | grep -i 'first-run setup code' | tail -n 1 |
+                sed -E 's/.*[Cc][Oo][Dd][Ee]:[[:space:]]*//; s/[[:space:]]*$//')
+            [[ -n "$setup_code" ]] && break
+            sleep 2
+        done
     fi
 
     # cron: 재부팅 후에도 자동 시작되도록 (restart: unless-stopped 보조)
