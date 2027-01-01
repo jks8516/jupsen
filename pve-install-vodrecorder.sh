@@ -217,13 +217,22 @@ host_mode() {
       --storage "$CT_STORAGE" --rootfs "${CT_STORAGE}:${DISK_GB}" \
       --onboot 1
     pct start "$VMID"
-    info "네트워크 대기..."
-    local i
+    info "네트워크 대기 (최대 60초, '.'은 재시도 의미입니다)..."
+    local i NET_OK=0
     for i in $(seq 1 30); do
-      pct exec "$VMID" -- bash -c 'ping -c1 -W2 1.1.1.1 &>/dev/null || getent hosts debian.org' &>/dev/null && break
+      if pct exec "$VMID" -- bash -c 'ip -4 -o addr show dev eth0 | grep -q "inet " && getent hosts github.com >/dev/null 2>&1'; then
+        NET_OK=1; break
+      fi
+      printf '.'
       sleep 2
     done
-    [[ $i -le 30 ]] || { warn "LXC 네트워크 확인 실패 — 설치를 건너뜁니다. 확인 후 재실행하세요"; exit 1; }
+    echo
+    if [[ $NET_OK -eq 1 ]]; then
+      ok "LXC $VMID 네트워크 준비 완료 ($(pct exec "$VMID" -- ip -4 -o addr show dev eth0 | awk '$3=="inet"{print $4}' | head -1 | awk -F/ '{print $1}'))"
+    else
+      warn "LXC 네트워크 확인 실패 — 그대로 진행합니다. 실패하면 CT의 브리지(vmbr0)/DHCP를 확인한 뒤 같은 명령을 재실행하세요:"
+      pct exec "$VMID" -- ip -4 addr show dev eth0 2>/dev/null || true
+    fi
     ok "LXC $VMID 준비 완료"
   fi
 
