@@ -228,22 +228,32 @@ inside_mode() {
 
   section "VODRecorder 소스 준비 ($VERSION)"
   mkdir -p "$BASE"
-  if [[ ! -d "$BASE/repo/.git" ]]; then
-    git clone --depth 1 --branch "$VERSION" "https://github.com/PCBiS/VODRecorder.git" "$BASE/repo"
-  else
-    cd "$BASE/repo"
-    git fetch --tags --depth 1 origin >/dev/null 2>&1 || true
-    git fetch --depth 1 origin "$BRANCH" >/dev/null 2>&1 || true
-  fi
-  cd "$BASE/repo"
+  # latest → GitHub Releases/latest로 실제 태그 해석 후 클론
+  # (shallow 클론엔 태그가 없어서 로컬 git tag 탐색은 동작하지 않는다)
   if [[ "$VERSION" == "latest" ]]; then
-    VER_TAG=$(git tag --sort=-v:refname | head -1)
+    VER_TAG=$(curl -fsSL https://api.github.com/repos/PCBiS/VODRecorder/releases/latest 2>/dev/null | jq -r '.tag_name // empty')
+    if [[ -z "$VER_TAG" ]]; then
+      VER_TAG=$(git ls-remote --tags https://github.com/PCBiS/VODRecorder.git 2>/dev/null \
+        | awk -F/ '{print $NF}' | grep -v '\^{}$' | sort -V | tail -1)
+    fi
     VER_TAG=${VER_TAG:-"$BRANCH"}
   else
     VER_TAG="$VERSION"
   fi
-  git checkout -q "$VER_TAG" 2>/dev/null || git checkout -q "origin/$BRANCH"
-  ok "체크아웃: $VER_TAG"
+  if [[ ! -d "$BASE/repo/.git" ]]; then
+    git clone --depth 1 --branch "$VER_TAG" "https://github.com/PCBiS/VODRecorder.git" "$BASE/repo"
+  else
+    cd "$BASE/repo"
+    if [[ "$VER_TAG" == "$BRANCH" ]]; then
+      git fetch --depth 1 origin "$BRANCH" >/dev/null 2>&1 || true
+      git checkout -q FETCH_HEAD 2>/dev/null || true
+    else
+      git fetch --depth 1 origin "refs/tags/$VER_TAG:refs/tags/$VER_TAG" >/dev/null 2>&1 || true
+      git checkout -q "$VER_TAG" 2>/dev/null || git checkout -q "origin/$BRANCH" 2>/dev/null || true
+    fi
+  fi
+  cd "$BASE/repo"
+  ok "체크아웃: $(git describe --tags --always 2>/dev/null || echo "$VER_TAG")"
 
   # latest였고 훅에서 다시 확인할 수 있게 저장소 기본 브랜치로 리모트 남겨둠
   REMOTE_DEFAULT=$(git remote show origin 2>/dev/null | sed -n 's/.*HEAD branch: //p')
