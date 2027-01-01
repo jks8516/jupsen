@@ -90,6 +90,7 @@ EOF
 # ==========================================
 INSIDE=0
 CTID="201"
+CTID_SET=0
 DISK="8"
 CORES="2"
 RAM="2048"
@@ -104,7 +105,7 @@ while [[ $# -gt 0 ]]; do
         --keyfile) FLLM_KEYFILE="$2"; shift ;;
         --yes) ASK=0 ;;
         --port=*) FLLM_PORT="${1#*=}" ;;
-        *) CTID="$1" ;;
+        *) CTID="$1"; CTID_SET=1 ;;
     esac
     shift
 done
@@ -112,6 +113,22 @@ done
 if [[ ! "$CTID" =~ ^[0-9]+$ ]]; then
     msg_error "CTID는 숫자여야 합니다: '$CTID'"
 fi
+
+# CT가 이 스크립트로 만든 FreeLLMAPI용인지 확인 (description 마크 또는 설치 흔적)
+function is_freellmapi_ct() {
+    pct config "$1" 2>/dev/null | grep -qi 'freellmapi' && return 0
+    pct status "$1" 2>/dev/null | grep -q 'running' && pct exec "$1" -- test -d /etc/freellmapi 2>/dev/null && return 0
+    return 1
+}
+
+# 그 번호부터 비어 있는 다음 CTID 찾기
+function next_free_ctid() {
+    local id="$1"
+    while pct status "$id" &>/dev/null; do
+        id=$((id + 1))
+    done
+    echo "$id"
+}
 
 # ==========================================
 # 내부 실행: 컨테이너 안에서 FreeLLMAPI 설치
@@ -269,6 +286,15 @@ run_host() {
         rm -f "$temp_config"
     fi
 
+    # 기본 CTID가 다른 용도의 컨테이너와 충돌하면 자동으로 빈 번호를 고른다.
+    # (이 스크립트로 만든 CT면 재실행으로 보고 그대로 재사용)
+    if pct status "$CTID" &>/dev/null && ! is_freellmapi_ct "$CTID" && [[ "$CTID_SET" -eq 0 ]]; then
+        local new_id
+        new_id=$(next_free_ctid "$((CTID + 1))")
+        echo -e "  ${YELLOW}CT $CTID 은 다른 용도의 컨테이너입니다. 빈 번호 ${new_id} 을(를) 사용합니다.${RESET}"
+        CTID="$new_id"
+    fi
+
     echo ""
     echo "  CTID: $CTID | 디스크: ${DISK}GB | CPU: $CORES | RAM: ${RAM}MB | 포트: $FLLM_PORT"
     echo ""
@@ -298,6 +324,7 @@ run_host() {
             --swap 512 \
             --rootfs "local-lvm:${DISK}G" \
             --net0 name=eth0,bridge=vmbr0,ip=dhcp \
+            --description "FreeLLMAPI - OpenAI 호환 무료 LLM API 프록시" \
             --onboot 1
         msg_ok "LXC 컨테이너 생성"
     else
@@ -306,7 +333,8 @@ run_host() {
 
     # 리소스 설정 재적용 (생성된 컨테이너에도)
     msg_info "리소스 설정 적용 중"
-    pct set "$CTID" --cores "$CORES" --memory "$RAM" --onboot 1 2>/dev/null || true
+    pct set "$CTID" --cores "$CORES" --memory "$RAM" --onboot 1 \
+        --description "FreeLLMAPI - OpenAI 호환 무료 LLM API 프록시" 2>/dev/null || true
 
     # Docker용 볼륨 (기존 마운트를 건드리지 않게 첫 빈 슬롯을 고른다. 이미 있으면 생략)
     if ! pct config "$CTID" | grep -q 'mp=/var/lib/docker'; then
