@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 
-# Copyright (c) 2025-2026 jks8516
-# License: MIT | https://github.com/jks8516/pve-scripts/raw/main/LICENSE
-# Source: https://github.com/jks8516/pve-scripts
+# Copyright (c) 2025-2026 jupsen
+# License: MIT | https://github.com/jupsen/pve-scripts/raw/main/LICENSE
+# Source: https://github.com/jupsen/pve-scripts
 # Style: community-scripts.org (https://community-scripts.org) 설치 스크립트 규약
 #
 # FreeLLMAPI — 가상 LXC 컨테이너에 OpenAI 호환 무료 LLM API 프록시 설치
 #
 # Usage:
-#   bash -c "$(wget -qLO - https://raw.githubusercontent.com/jks8516/pve-scripts/main/pve-install-freellmapi.sh?v=$(date +%s))"
+#   bash -c "$(wget -qLO - https://jupsen.github.io/pve-scripts/pve-install-freellmapi.sh?v=$(date +%s%N))"
 #
 # PVE 호스트에서 실행하면 LXC 컨테이너를 만들고 스스로 컨테이너 안에서 다시 실행된다.
 # 컨테이너 안에서 직접 실행해도 된다.
@@ -19,7 +19,7 @@
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.11"
+readonly SCRIPT_VERSION="2027-01-02.12"
 
 # ==========================================
 # Colors & Messages (community-scripts 방식)
@@ -97,6 +97,7 @@ function header_info() {
 
   FreeLLMAPI installer for Proxmox VE LXC
 EOF
+    echo -e "  ${GREEN}v${SCRIPT_VERSION}${RESET}"
     echo ""
 }
 
@@ -603,14 +604,30 @@ run_host() {
     echo ""
     echo "  ${YELLOW}설치를 컨테이너 안에서 계속합니다...${RESET}"
     echo ""
-    # bash -c "$(wget ...)" 로 실행된 경우 $0 이 파일이 아니므로 원본 URL에서 받아온다
+    # bash -c "$(wget ...)" 로 실행된 경우 $0 이 파일이 아니므로 원본 URL에서 받아온다.
+    # 스크립트가 깨진 채로 재다운로드되면(캐시/전처리) pct exec 안에서 의미불명
+    # 라인 에러가 나므로, 여기서 직접 실행 가능한지까지 검사한다.
     local self=""
     if [[ -f "$0" ]]; then
         self="$0"
     else
         self="/tmp/freellmapi-self.$$"
-        wget -qO "$self" "https://raw.githubusercontent.com/jks8516/pve-scripts/main/pve-install-freellmapi.sh?r=$RANDOM" \
-            || msg_error "스크립트 재다운로드 실패 (pct exec 주입용)"
+        local urls=(
+            "${SCRIPT_URL:-}"
+            "https://raw.githubusercontent.com/jupsen/pve-scripts/main/pve-install-freellmapi.sh?v=$(date +%s%N)"
+            "https://jupsen.github.io/pve-scripts/pve-install-freellmapi.sh?v=$(date +%s%N)"
+        )
+        local u
+        for u in "${urls[@]}"; do
+            [[ -z "$u" ]] && continue
+            if wget -qO "$self" "$u" && LC_ALL=C grep -q "SCRIPT_VERSION=" "$self" \
+                && ! LC_ALL=C grep -q $'\r' "$self" && bash -n "$self" 2>/dev/null; then
+                break
+            fi
+            msg_warn "재다운로드한 스크립트가 온전하지 않습니다: $u (다음 소스 시도)"
+            rm -f "$self"
+        done
+        [[ -f "$self" ]] || msg_error "스크립트 재다운로드 실패 (pct exec 주입용)"
     fi
     local inject=(--inside --port "$FLLM_PORT")
     if [[ -n "$keyfile" ]]; then
