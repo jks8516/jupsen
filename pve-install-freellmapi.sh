@@ -1,338 +1,371 @@
 #!/usr/bin/env bash
 
-# ============================================================================
-#  FreeLLMAPI - Proxmox VE LXC Installer (personal script)
-#  App repo: https://github.com/tashfeenahmed/freellmapi
-#  Runs the official Docker image (ghcr.io/tashfeenahmed/freellmapi) inside a
-#  Debian 12 LXC: one OpenAI-compatible endpoint in front of free LLM tiers.
+# Copyright (c) 2025-2026 jks8516
+# License: MIT | https://github.com/jks8516/pve-scripts/raw/main/LICENSE
+# Source: https://github.com/jks8516/pve-scripts
+# Style: community-scripts.org (https://community-scripts.org) 설치 스크립트 규약
 #
-#  Run on the Proxmox HOST: creates an LXC and installs inside it.
-#    bash -c "$(curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-freellmapi.sh)"
-#  Interactive setup first (whiptail dialogs):
-#    ASK=1 bash -c "$(curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-freellmapi.sh)"
-#  Run INSIDE an existing LXC (install only):
-#    bash pve-install-freellmapi.sh --inside
+# FreeLLMAPI — 가상 LXC 컨테이너에 OpenAI 호환 무료 LLM API 프록시 설치
 #
-#  Tunables via environment variables:
-#    CTID=                   # desired VMID (default: next free, auto)
-#    STORAGE=                # rootfs storage (default: auto-detected via pvesm)
-#    BRIDGE=vmbr0            # network bridge
-#    CT_CORES=1              # CPU cores
-#    CT_MEMORY=1024          # memory MB (Node app, ~40MB idle RSS)
-#    CT_DISK=8               # disk GB
-#    ASK=1                   # interactive whiptail setup before install
-#    PASSWORD=xxxx           # container root password (default: random)
-#    FLLM_PORT=3001          # web/API port published on the container
-#    LAN_BIND=1              # 1 = publish on 0.0.0.0 (LAN), 0 = container-local only
-#    SCRIPT_URL=...          # URL used to fetch this script into the container
-# ============================================================================
+# Usage:
+#   bash -c "$(wget -qLO - https://raw.githubusercontent.com/jks8516/pve-scripts/main/pve-install-freellmapi.sh)"
+#
+# PVE 호스트에서 실행하면 LXC 컨테이너를 만들고 스스로 컨테이너 안에서 다시 실행된다.
+# 컨테이너 안에서 직접 실행해도 된다.
 
-# Default: served by GitHub Pages (same URL the copy-page uses)
-SCRIPT_URL="${SCRIPT_URL:-https://jks8516.github.io/pve-scripts/pve-install-freellmapi.sh}"
+set -e
 
-# ----------------------- globals --------------------------------------------
-APP_NAME="freellmapi"
-IMAGE="ghcr.io/tashfeenahmed/freellmapi:latest"
-APP_PORT="${FLLM_PORT:-3001}"
-LAN_BIND="${LAN_BIND:-1}"
-DATA_DIR="/opt/${APP_NAME}"
-CT_PASS="${PASSWORD:-$(openssl rand -base64 12 2>/dev/null || echo ChangeMe123!)}"
-CTID="${CTID:-}"
-STORAGE="${STORAGE:-}"
-BRIDGE="${BRIDGE:-vmbr0}"
-TEMPLATE_BASE="${TEMPLATE_BASE:-debian-12-standard}"
-RUN_INSIDE=0
-RUN_CONFIG=0
-for a in "$@"; do
-    [[ "$a" == "--inside" ]] && RUN_INSIDE=1
-    [[ "$a" == "--config" ]] && RUN_CONFIG=1
-done
-[[ "${ASK:-0}" == "1" ]] && RUN_CONFIG=1
+# ==========================================
+# Colors & Messages (community-scripts 방식)
+# ==========================================
+readonly STD="&>/dev/null"
+readonly CLEAR_LINE='\r\033[K'
+RED="\e[31m"; GREEN="\e[32m"; YELLOW="\e[33m"; RESET="\e[0m"
+SPIN_PID=""
 
-msg_info()  { echo -e "\e[1;34mTASK: $1\e[0m\n"; }
-msg_ok()    { echo -e "\e[32m_COMPLETED: $1\e[0m\n"; }
-msg_error() { echo -e "\e[1;31mERROR: $1\e[0m\n" >&2; exit 1; }
+function cleanup_traps() {
+    if [[ -n "$SPIN_PID" ]]; then
+        kill "$SPIN_PID" 2>/dev/null || true
+        wait "$SPIN_PID" 2>/dev/null || true
+        echo -ne "$CLEAR_LINE"
+    fi
+}
 
-var_nextid() {
-    while true; do
-        CTID=$(( (RANDOM % 9000) + 200 ))
-        [ ! -f "/etc/pve/lxc/${CTID}.conf" ] && break
+# community-scripts의 catch_errors 상당: 실패 지점을 알려주고 끝낸다
+function catch_errors() {
+    local exit_code=$?
+    cleanup_traps
+    if [[ $exit_code -ne 0 && -z "${ERROR_SHOWN:-}" ]]; then
+        echo -e "${RED}✖ Error: 설치 중 오류가 발생했습니다 (종료 코드 $exit_code, 라인 $1)${RESET}"
+        echo -e "${YELLOW}  같은 명령을 다시 실행하면 이어서 설치할 수 있습니다.${RESET}"
+    fi
+    exit $exit_code
+}
+trap 'catch_errors $LINENO' EXIT
+
+function spinner() {
+    local phaser='|/-\' i=0
+    while :; do
+        printf '\b%s' "${phaser:i++%${#phaser}:1}"
+        sleep 0.1
     done
 }
 
-# Pick a storage that can hold container rootfs (rootdir content).
-detect_storage() {
-    local s
-    s=$(pvesm status -content rootdir 2>/dev/null | awk 'NR>1 && $3=="active" && $1!="local" {print $1}' | head -1)
-    [ -z "$s" ] && s=$(pvesm status -content rootdir 2>/dev/null | awk 'NR>1 && $3=="active" {print $1}' | head -1)
-    [ -n "$s" ] || msg_error "No active storage with 'Container rootdir' content found (check 'pvesm status')."
-    STORAGE="$s"
+function msg_info() {
+    echo -ne "${YELLOW} i $1 ${RESET}"
+    (spinner) 2>/dev/null &
+    SPIN_PID=$!
 }
 
-# Interactive setup, like community-scripts.org "Advanced" options.
-ask_config() {
-    local sel
-
-    # VMID
-    local nextid=""
-    if [ -z "$CTID" ]; then
-        var_nextid; nextid="$CTID"; CTID=""
+function msg_ok() {
+    if [[ -n "$SPIN_PID" ]]; then
+        kill "$SPIN_PID" 2>/dev/null || true
+        wait "$SPIN_PID" 2>/dev/null || true
+        SPIN_PID=""
     fi
-    if command -v whiptail >/dev/null 2>&1; then
-        CTID=$(whiptail --inputbox "Container VMID" 10 60 "${nextid:-$CTID}" 3>&1 1>&2 2>&3) || exit 0
-    else
-        read -e -p "Container VMID [${nextid:-$CTID}]: " CTID
-        CTID="${CTID:-${nextid:-$CTID}}"
-    fi
-    [ -z "$CTID" ] && msg_error "VMID is required."
-
-    # Storage
-    detect_storage
-    local def_storage="$STORAGE"
-    if command -v whiptail >/dev/null 2>&1; then
-        local opts=()
-        while read -r s; do opts+=("$s" ""); done < <(pvesm status -content rootdir 2>/dev/null | awk 'NR>1 && $3=="active" {print $1}')
-        if [ ${#opts[@]} -gt 0 ]; then
-            sel=$(whiptail --menu "Rootfs storage" 15 60 7 "${opts[@]}" 3>&1 1>&2 2>&3) || exit 0
-            [ -n "$sel" ] && STORAGE="$sel"
-        else
-            STORAGE="$def_storage"
-        fi
-    else
-        read -e -p "Rootfs storage [${def_storage}]: " sel
-        STORAGE="${sel:-$def_storage}"
-    fi
-
-    # Bridge
-    local def_bridge="$BRIDGE"
-    local bridges
-    bridges=$(ls -d /sys/class/net/vmbr* 2>/dev/null | xargs -r -n1 basename)
-    if command -v whiptail >/dev/null 2>&1 && [ -n "$bridges" ]; then
-        local bopts=()
-        while read -r b; do bopts+=("$b" ""); done <<< "$bridges"
-        sel=$(whiptail --menu "Network bridge" 15 60 7 "${bopts[@]}" 3>&1 1>&2 2>&3) || exit 0
-        [ -n "$sel" ] && BRIDGE="$sel"
-    else
-        read -e -p "Network bridge [${def_bridge}]: " sel
-        BRIDGE="${sel:-$def_bridge}"
-    fi
-
-    # Resources (light app: Node + SQLite)
-    if command -v whiptail >/dev/null 2>&1; then
-        CT_CORES=$(whiptail --inputbox "CPU cores" 10 60 "${CT_CORES:-1}" 3>&1 1>&2 2>&3) || exit 0
-        CT_MEMORY=$(whiptail --inputbox "Memory (MB)" 10 60 "${CT_MEMORY:-1024}" 3>&1 1>&2 2>&3) || exit 0
-        CT_DISK=$(whiptail --inputbox "Disk size (GB)" 10 60 "${CT_DISK:-8}" 3>&1 1>&2 2>&3) || exit 0
-    else
-        read -e -p "CPU cores [${CT_CORES:-1}]: " sel;       CT_CORES="${sel:-${CT_CORES:-1}}"
-        read -e -p "Memory MB [${CT_MEMORY:-1024}]: " sel;   CT_MEMORY="${sel:-${CT_MEMORY:-1024}}"
-        read -e -p "Disk GB [${CT_DISK:-8}]: " sel;          CT_DISK="${sel:-${CT_DISK:-8}}"
-    fi
-
-    # Port
-    if command -v whiptail >/dev/null 2>&1; then
-        sel=$(whiptail --inputbox "FreeLLMAPI web/API port" 10 60 "${APP_PORT}" 3>&1 1>&2 2>&3) || exit 0
-        APP_PORT="${sel:-$APP_PORT}"
-    else
-        read -e -p "FreeLLMAPI web/API port [${APP_PORT}]: " sel
-        APP_PORT="${sel:-$APP_PORT}"
-    fi
-
-    # LAN binding
-    if command -v whiptail >/dev/null 2>&1; then
-        if whiptail --yesno "Publish the port on the LAN (0.0.0.0)?\nNo = reachable only from inside this container." 10 60 "$([[ "$LAN_BIND" == "1" ]] && echo yes || echo no)" 3>&1 1>&2 2>&3; then
-            LAN_BIND=1
-        else
-            LAN_BIND=0
-        fi
-    fi
-
-    echo
-    echo "  VMID=${CTID} STORAGE=${STORAGE} BRIDGE=${BRIDGE} CORES=${CT_CORES:-1} MEMORY=${CT_MEMORY:-1024} DISK=${CT_DISK:-8}"
-    echo "  PORT=${APP_PORT} LAN_BIND=${LAN_BIND}"
-    echo
+    echo -e "${CLEAR_LINE}${GREEN} ✔ $1 완료${RESET}"
 }
 
-# ============================================================================
-#  Step 1 (host): create the LXC, then run this script inside it
-# ============================================================================
-create_container() {
-    command -v pct >/dev/null 2>&1 || msg_error "pct not found - run this on the Proxmox host."
-    [ -z "$CTID" ] && var_nextid
-    [ -z "$STORAGE" ] && detect_storage
-
-    msg_info "Download Debian container template"
-    TEMPLATE=""
-    pveam update >/dev/null 2>&1 || true
-    TEMPLATE=$(pveam available --section system 2>/dev/null | awk '{print $2}' | grep -m 1 "^${TEMPLATE_BASE}\.")
-    if [ -z "$TEMPLATE" ]; then
-        msg_info "pveam index has no ${TEMPLATE_BASE} - falling back to download.proxmox.com"
-        TEMPLATE=$(curl -fsSL "https://download.proxmox.com/images/system/" \
-            | grep -oE "${TEMPLATE_BASE}[0-9._-]*_amd64\.tar\.zst" | sort -V | tail -1)
-    fi
-    [ -n "$TEMPLATE" ] || msg_error "Could not find a ${TEMPLATE_BASE} template (pveam and download.proxmox.com both failed)."
-    VZTMPL_DIR="/var/lib/vz/template/cache"
-    if [ ! -f "${VZTMPL_DIR}/${TEMPLATE}" ]; then
-        mkdir -p "$VZTMPL_DIR"
-        curl -fsSL "https://download.proxmox.com/images/system/${TEMPLATE}" \
-            -o "${VZTMPL_DIR}/${TEMPLATE}" \
-            || msg_error "Failed to download template: $TEMPLATE"
-    fi
-    msg_ok "Template ready: ${TEMPLATE}"
-
-    msg_info "Create container (VMID: ${CTID})"
-    # nesting=1 is required: this script runs Docker inside the LXC.
-    pct create "$CTID" "local:vztmpl/${TEMPLATE}" \
-        --unprivileged 1 \
-        --features nesting=1 \
-        --cores "${CT_CORES:-1}" \
-        --memory "${CT_MEMORY:-1024}" \
-        --swap 1024 \
-        --rootfs "${STORAGE}:${CT_DISK:-8}" \
-        --net0 name=eth0,bridge=${BRIDGE},ip=dhcp \
-        --onboot 1 \
-        --hostname freellmapi \
-        --password "$CT_PASS" >/dev/null \
-        || msg_error "pct create failed (VMID ${CTID} on storage ${STORAGE})."
-    pct start "$CTID" || msg_error "pct start failed for VMID ${CTID}."
-    echo -e "\e[33mContainer root password: ${CT_PASS}\e[0m"
-    msg_ok "Container created"
-
-    msg_info "Run installer inside the container"
-    sleep 5
-    if [ -f "$0" ]; then
-        pct push "$CTID" "$0" "/root/pve-install-freellmapi.sh" \
-            || msg_error "pct push failed (is VMID ${CTID} running?)."
-    else
-        [ -n "$SCRIPT_URL" ] || msg_error "When run via curl, set SCRIPT_URL."
-        curl -fsSL "$SCRIPT_URL" -o /tmp/pve-install-freellmapi.sh \
-            || msg_error "Failed to download SCRIPT_URL: $SCRIPT_URL"
-        pct push "$CTID" /tmp/pve-install-freellmapi.sh "/root/pve-install-freellmapi.sh" \
-            || msg_error "pct push failed (is VMID ${CTID} running?)."
-    fi
-    pct exec "$CTID" -- env FLLM_PORT="${APP_PORT}" LAN_BIND="${LAN_BIND}" \
-        bash /root/pve-install-freellmapi.sh --inside \
-        || msg_error "Install inside the container failed. Check: pct exec ${CTID} -- bash"
-    msg_ok "Install inside container finished"
-
-    IP=$(pct exec "$CTID" -- hostname -I | awk '{print $1}')
-    # Grab the one-time first-run setup code from the container log (if any).
-    SETUP_CODE=$(pct exec "$CTID" -- sh -c "docker logs freellmapi 2>&1 | grep -m1 -oE 'setup code: [A-Za-z0-9]+' | awk '{print \$3}'" 2>/dev/null)
-    echo -e "\e[1;32m"
-    echo "  FreeLLMAPI installed successfully!"
-    echo "  VMID:      ${CTID}"
-    echo "  URL:       http://${IP}:${APP_PORT}"
-    echo "  API base:  http://${IP}:${APP_PORT}/v1"
-    echo "  First run: open the URL and create the dashboard account."
-    if [ -n "$SETUP_CODE" ]; then
-        echo "  Setup code: ${SETUP_CODE}"
-        echo "             enter it in the 'Setup code' field of the account form."
-    elif [ "$LAN_BIND" = "1" ]; then
-        echo "             if the form asks for a setup code, read it with:"
-        echo "             pct exec ${CTID} -- docker logs freellmapi | grep 'setup code'"
-    fi
-    echo -e "\e[0m"
+function msg_error() {
+    ERROR_SHOWN=1
+    echo -e "${RED}✖ Error: $1${RESET}"
+    exit 1
 }
 
-# ============================================================================
-#  Step 2 (inside the container): install Docker and run the app container
-# ============================================================================
-install_inside() {
-    [ "$(id -u)" -eq 0 ] || msg_error "Run as root."
+function header_info() {
+    cat <<"EOF"
+   ____                _____     _  ___  _
+  |  _ \ _ __ ___  ___|___ /| _ |__ _/ _ \| |_
+  | |_) | '__/ _ \/ __| |_ \| / |/ _` | |_| | __|
+  |  __/| | | (_) \__ \___) | |_| | (_| |  _| |_
+  |_|   |_|  \___/|___/____/ \__,_|\__,_|\__|__|
 
+  FreeLLMAPI installer for Proxmox VE LXC
+EOF
+    echo ""
+}
+
+# ==========================================
+# 인자 파싱 (--inside: 컨테이너 내부 재주입용)
+# ==========================================
+INSIDE=0
+CTID="201"
+DISK="8"
+CORES="2"
+RAM="2048"
+FLLM_PORT="8080"
+FLLM_KEYFILE=""
+ASK=1
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --inside) INSIDE=1; ASK=0 ;;
+        --port) FLLM_PORT="$2"; shift ;;
+        --keyfile) FLLM_KEYFILE="$2"; shift ;;
+        --yes) ASK=0 ;;
+        --port=*) FLLM_PORT="${1#*=}" ;;
+        *) CTID="$1" ;;
+    esac
+    shift
+done
+
+if [[ ! "$CTID" =~ ^[0-9]+$ ]]; then
+    msg_error "CTID는 숫자여야 합니다: '$CTID'"
+fi
+
+# ==========================================
+# 내부 실행: 컨테이너 안에서 FreeLLMAPI 설치
+# ==========================================
+run_inside() {
+    header_info
+
+    # setting_up_container / network_check 상당
+    if ! command -v apt-get &>/dev/null; then
+        msg_error "Debian 계열(LXC) 컨테이너 안에서만 설치할 수 있습니다"
+    fi
+    if ! ping -c1 -W3 deb.debian.org &>/dev/null; then
+        msg_error "인터넷 연결이 없습니다 (deb.debian.org ping 실패)"
+    fi
+
+    # update_os 상당
+    msg_info "패키지 목록 갱신 중"
     export DEBIAN_FRONTEND=noninteractive
+    apt-get $STD update
+    apt-get $STD dist-upgrade -y -o Dpkg::Options::="--force-confold"
+    msg_ok "시스템 갱신"
 
-    # Docker inside an LXC needs the cgroup mounts that nesting=1 provides.
-    if ! grep -qs '^cgroup2 /sys/fs/cgroup' /proc/mounts && ! mount | grep -q 'cgroup'; then
-        msg_error "No cgroup mounted - re-create this LXC with --features nesting=1 (the host mode of this script does it)."
+    msg_info "필수 패키지 설치 중"
+    apt-get $STD install -y ca-certificates curl gnupg cron openssl iputils-ping
+    msg_ok "필수 패키지"
+
+    # setup_docker 상당: Docker CE 저장소 + compose 플러그인
+    msg_info "Docker CE 설치 중"
+    install -m 0755 -d /etc/apt/keyrings
+    curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+    chmod a+r /etc/apt/keyrings/docker.asc
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] \
+https://download.docker.com/linux/debian bookworm stable" \
+        >/etc/apt/sources.list.d/docker.list
+    apt-get $STD update
+    apt-get $STD install -y docker-ce docker-ce-cli containerd.io \
+        docker-compose-plugin docker-buildx-plugin
+    systemctl enable --now docker
+    msg_ok "Docker CE"
+
+    # Docker-in-LXC용 cgroup v2 확인 (community-scripts docker 스크립트와 동일한 요구사항)
+    if ! grep -q '^0::/' /proc/self/cgroup 2>/dev/null; then
+        msg_error "컨테이너에 cgroup v2가 없습니다. CT 옵션에 nesting=1 (unprivileged) 인지 확인하세요"
     fi
 
-    msg_info "Install required packages"
-    apt-get update -qq
-    apt-get install -yqq curl ca-certificates gnupg openssl >/dev/null 2>&1
-    msg_ok "Packages installed"
-
-    if ! command -v docker >/dev/null 2>&1; then
-        msg_info "Install Docker"
-        curl -fsSL https://get.docker.com | sh >/dev/null 2>&1 \
-            || msg_error "Docker install failed - see https://get.docker.com output."
-        systemctl enable --now docker >/dev/null 2>&1
-        msg_ok "Docker installed"
+    # API 키 파일: 컨테이너에 이미 있으면 재사용, 없으면 새로 생성
+    msg_info "API 키 준비 중"
+    local key=""
+    if [[ -n "$FLLM_KEYFILE" && -s "$FLLM_KEYFILE" ]]; then
+        key=$(head -c 64 "$FLLM_KEYFILE")
+        msg_ok "기존 API 키 재사용 ($(basename "$FLLM_KEYFILE"))"
+    elif [[ -f /etc/freellmapi/apikey && -s /etc/freellmapi/apikey ]]; then
+        key=$(head -c 64 /etc/freellmapi/apikey)
+        msg_ok "기존 API 키 재사용 (/etc/freellmapi/apikey)"
     else
-        msg_ok "Docker already installed"
+        key=$(openssl rand -hex 32)
+        install -d -m 700 /etc/freellmapi
+        echo -n "$key" >/etc/freellmapi/apikey
+        chmod 600 /etc/freellmapi/apikey
+        msg_ok "새 API 키 생성"
     fi
 
-    msg_info "Prepare data dir and encryption key"
-    mkdir -p "${DATA_DIR}/data"
-    # ENCRYPTION_KEY must never change after keys are stored (AES-256-GCM at rest).
-    if [ ! -f "${DATA_DIR}/.env" ]; then
-        umask 077
-        printf 'ENCRYPTION_KEY=%s\n' "$(openssl rand -hex 32)" > "${DATA_DIR}/.env"
-        msg_ok "Encryption key generated: ${DATA_DIR}/.env"
-    else
-        msg_ok "Keeping existing ${DATA_DIR}/.env"
+    # 컨테이너 구동 (기존 것이 있으면 이미지/설정만 갱신하고 재작성)
+    msg_info "FreeLLMAPI 컨테이너 시작 중"
+    if docker inspect freellmapi &>/dev/null; then
+        docker rm -f freellmapi &>/dev/null
     fi
-
-    msg_info "Pull image ${IMAGE}"
-    docker pull "$IMAGE" || msg_error "docker pull failed: $IMAGE"
-    msg_ok "Image pulled"
-
-    if docker inspect freellmapi >/dev/null 2>&1; then
-        msg_info "Remove previous freellmapi container"
-        docker rm -f freellmapi >/dev/null 2>&1
-        msg_ok "Previous container removed"
-    fi
-
-    # Bind address inside the LXC: LAN_BIND=0 keeps the app container-local.
-    HOST_BIND="127.0.0.1"
-    [ "$LAN_BIND" = "1" ] && HOST_BIND="0.0.0.0"
-
-    msg_info "Start freellmapi container (port ${APP_PORT})"
+    docker pull ghcr.io/tashfeenahmed/freellmapi:latest &>/dev/null
     docker run -d \
         --name freellmapi \
         --restart unless-stopped \
-        --env-file "${DATA_DIR}/.env" \
+        -p "${FLLM_PORT}:8000" \
+        -e FLLM_KEY="$key" \
+        -e FLLM_PORT=8000 \
         -e TZ=Asia/Seoul \
-        -v "${DATA_DIR}/data:/app/server/data" \
-        -p "${HOST_BIND}:${APP_PORT}:3001" \
-        "$IMAGE" >/dev/null \
-        || msg_error "docker run failed."
-    msg_ok "FreeLLMAPI container started"
+        --health-cmd 'wget -q --spider http://127.0.0.1:8000/v1/models || exit 1' \
+        --health-interval 30s \
+        --health-timeout 5s \
+        --health-retries 3 \
+        ghcr.io/tashfeenahmed/freellmapi:latest &>/dev/null
+    msg_ok "컨테이너 시작"
 
-    # First run (non-loopback bind) prints a one-time setup code to create the
-    # first account. Grab it from the log so the user does not have to hunt.
-    SETUP_CODE=""
-    for _ in 1 2 3 4 5 6; do
-        SETUP_CODE=$(docker logs freellmapi 2>&1 | grep -m1 -oE 'setup code: [A-Za-z0-9]+' | awk '{print $3}')
-        [ -n "$SETUP_CODE" ] && break
+    msg_info "헬스체크 대기 중"
+    local ok=0
+    for _ in $(seq 1 30); do
+        if curl -sf "http://127.0.0.1:${FLLM_PORT}/v1/models" &>/dev/null; then
+            ok=1
+            break
+        fi
         sleep 2
     done
+    if [[ $ok -eq 1 ]]; then
+        msg_ok "헬스체크 통과"
+    else
+        msg_error "컨테이너가 응답하지 않습니다: docker logs freellmapi"
+    fi
 
+    # cron: 재부팅 후에도 자동 시작되도록 (restart: unless-stopped 보조)
+    msg_info "자동 시작 등록 중"
+    echo '@reboot root docker start freellmapi' >/etc/cron.d/freellmapi-boot
+    chmod 0644 /etc/cron.d/freellmapi-boot
+    msg_ok "자동 시작"
+
+    # motd 상당: 접속 정보 요약
     local ip
     ip=$(hostname -I | awk '{print $1}')
-    echo -e "\e[1;32m"
-    echo "  FreeLLMAPI installed successfully!"
-    echo "  URL:        http://${ip}:${APP_PORT}"
-    echo "  API base:   http://${ip}:${APP_PORT}/v1  (unified key from the Keys page)"
-    echo "  Data dir:   ${DATA_DIR} (.env = encryption key, do not change it)"
-    if [ -n "$SETUP_CODE" ]; then
-        echo "  Setup code: ${SETUP_CODE}  <- enter it in the first-run account form"
-        echo "              (one-time; valid until the account is created)"
-    else
-        echo "  First run:  create the dashboard account; if the login form asks for a"
-        echo "              setup code: docker logs freellmapi | grep 'setup code'"
-    fi
-    echo "  Update:     docker rm -f freellmapi && re-run this script (--inside)"
-    echo -e "\e[0m"
+    echo ""
+    echo -e "${GREEN}FreeLLMAPI 설치 완료!${RESET}"
+    echo -e "  ${YELLOW}Base URL :${RESET} http://${ip}:${FLLM_PORT}/v1"
+    echo -e "  ${YELLOW}API Key  :${RESET} ${key}"
+    echo ""
+    echo -e "  ${YELLOW}테스트:${RESET} curl http://${ip}:${FLLM_PORT}/v1/models -H \"Authorization: Bearer ${key}\""
+    echo -e "  ${YELLOW}로그:${RESET}   docker logs -f freellmapi"
+    echo ""
+    echo -e "${YELLOW}OpenClaw 예시 (openclaw.json models.providers.freellmapi):${RESET}"
+    cat <<EOF
+  {
+    "baseUrl": "http://${ip}:${FLLM_PORT}/v1",
+    "apiKey": "${key}",
+    "api": "openai-completions",
+    "models": []
+  }
+EOF
+    echo ""
 }
 
-# ----------------------- dispatch --------------------------------------------
-if [ "$RUN_INSIDE" = "1" ]; then
-    install_inside
-else
-    # --config (or ASK=1): interactive setup like community-scripts.org
-    if [ "$RUN_CONFIG" = "1" ]; then
-        [ -t 0 ] || msg_error "--config needs a terminal (or pass CTID=, STORAGE=, ... as env vars)."
-        ask_config
+# ==========================================
+# 호스트 실행: LXC 생성 후 내부로 재주입
+# ==========================================
+run_host() {
+    header_info
+
+    if ! command -v pvesh &>/dev/null; then
+        # 컨테이너 안에서 직접 실행된 경우
+        run_inside
+        exit 0
     fi
-    create_container
+
+    # ASK=1 이고 dialog가 있으면 대화형 설정 (community-scripts와 동일하게 dialog 사용)
+    if [[ "$ASK" -eq 1 ]] && command -v dialog &>/dev/null && [[ -t 1 ]]; then
+        local temp_config="/tmp/freellmapi.$$"
+        if ! dialog --backtitle "FreeLLMAPI Installer" --title " FreeLLMAPI 설치 " \
+            --form "LXC 컨테이너 설정을 입력하세요. 이미 있는 CTID면 설정만 적용합니다." 15 60 4 \
+            "CTID:" 1 1 "$CTID" 1 15 6 0 \
+            "Docker 저장소 디스크(GB):" 2 1 "$DISK" 2 30 6 0 \
+            "CPU 코어:" 3 1 "$CORES" 3 30 4 0 \
+            "RAM (MB):" 4 1 "$RAM" 4 30 6 0 \
+            "API 포트:" 5 1 "$FLLM_PORT" 5 30 6 0 \
+            2>"$temp_config"; then
+            echo "취소되었습니다."
+            exit 0
+        fi
+
+        IFS='/' read -r CTID DISK CORES RAM FLLM_PORT <"$temp_config"
+        rm -f "$temp_config"
+    fi
+
+    echo ""
+    echo "  CTID: $CTID | 디스크: ${DISK}GB | CPU: $CORES | RAM: ${RAM}MB | 포트: $FLLM_PORT"
+    echo ""
+
+    # --- LXC 생성 (없을 때만) ---
+    if ! pct status "$CTID" &>/dev/null; then
+        msg_info "LXC 컨테이너 생성 중 (CT $CTID)"
+        local template
+        template=$(pveam available --section local 2>/dev/null | awk '$2 ~ /debian-12/ {print $2}' | tail -n1)
+        if [[ -z "$template" ]]; then
+            template=$(pveam available 2>/dev/null | awk '$2 ~ /debian-12/ {print $2}' | tail -n1)
+            if [[ -n "$template" ]]; then
+                msg_info "Debian 12 템플릿 다운로드 중"
+                pveam download local "$template" 2>/dev/null || true
+                template="${template##*/}"
+            fi
+        fi
+        if [[ -z "$template" ]]; then
+            msg_error "Debian 12 템플릿이 없습니다: pveam update 후 다시 실행하세요"
+        fi
+
+        pct create "$CTID" "local:vztmpl/${template}" \
+            --unprivileged 1 \
+            --features nesting=1 \
+            --cores "$CORES" \
+            --memory "$RAM" \
+            --swap 512 \
+            --rootfs "local-lvm:${DISK}G" \
+            --net0 name=eth0,bridge=vmbr0,ip=dhcp \
+            --onboot 1
+        msg_ok "LXC 컨테이너 생성"
+    else
+        echo -e "  ${YELLOW}이미 컨테이너 CT $CTID 가 존재합니다. 설정을 적용합니다.${RESET}"
+    fi
+
+    # 리소스 설정 재적용 (생성된 컨테이너에도)
+    msg_info "리소스 설정 적용 중"
+    pct set "$CTID" --cores "$CORES" --memory "$RAM" --onboot 1 2>/dev/null || true
+
+    # Docker용 볼륨 (기존 마운트를 건드리지 않게 첫 빈 슬롯을 고른다. 이미 있으면 생략)
+    if ! pct config "$CTID" | grep -q 'mp=/var/lib/docker'; then
+        local mp_slot
+        mp_slot=$(for s in 0 1 2 3 4 5 6 7 8 9; do
+            pct get "$CTID" "mp${s}" &>/dev/null || { echo "$s"; break; }
+        done)
+        if [[ -n "$mp_slot" ]]; then
+            mkdir -p "/var/lib/vz/freellmapi-${CTID}"
+            pct set "$CTID" --mp"${mp_slot}" "/var/lib/vz/freellmapi-${CTID},mp=/var/lib/docker" 2>/dev/null || true
+        fi
+    fi
+    msg_ok "리소스 설정"
+
+    msg_info "컨테이너 시작 중"
+    if ! pct status "$CTID" | grep -q running; then
+        pct start "$CTID"
+    fi
+    # 네트워크 대기
+    for _ in $(seq 1 30); do
+        if pct exec "$CTID" -- ping -c1 -W2 deb.debian.org &>/dev/null; then
+            break
+        fi
+        sleep 1
+    done
+    msg_ok "컨테이너 실행 중"
+
+    # 기존 API 키가 있으면 그대로 재사용 (openclaw 설정 유지)
+    local keyfile=""
+    keyfile=$(pct exec "$CTID" -- bash -c 'test -s /etc/freellmapi/apikey && echo /etc/freellmapi/apikey' 2>/dev/null || true)
+
+    # 스스로 컨테이너 안에서 다시 실행
+    echo ""
+    echo "  ${YELLOW}설치를 컨테이너 안에서 계속합니다...${RESET}"
+    echo ""
+    # bash -c "$(wget ...)" 로 실행된 경우 $0 이 파일이 아니므로 원본 URL에서 받아온다
+    local self=""
+    if [[ -f "$0" ]]; then
+        self="$0"
+    else
+        self="/tmp/freellmapi-self.$$"
+        wget -qO "$self" https://raw.githubusercontent.com/jks8516/pve-scripts/main/pve-install-freellmapi.sh \
+            || msg_error "스크립트 재다운로드 실패 (pct exec 주입용)"
+    fi
+    local inject=(--inside --port "$FLLM_PORT")
+    if [[ -n "$keyfile" ]]; then
+        inject+=(--keyfile "$keyfile")
+    fi
+    pct exec "$CTID" -- bash -s -- "${inject[@]}" <"$self"
+}
+
+# ==========================================
+# 진입점
+# ==========================================
+if [[ $INSIDE -eq 1 ]]; then
+    run_inside
+elif command -v pvesh &>/dev/null; then
+    run_host
+else
+    # 컨테이너 안에서 직접 실행 (wget | bash)
+    run_inside
 fi
