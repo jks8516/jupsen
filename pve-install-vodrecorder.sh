@@ -28,6 +28,14 @@
 #    --watch                자동 시청 작업기 추가 (실험적)
 #    --skip-install         LXC 생성만 하고 설치 생략
 #    --recreate-ct          이미 있으면 파기 후 재생성
+#    -y, --yes              대화형 질문 없이 기본값/옵션값으로 진행
+#
+#  실행하면 CT 번호·사양·포트를 대화형으로 물어봅니다(Enter = 기본값).
+#  파이프 실행(curl | bash)에서도 터미널이 있으면 질문합니다(/dev/tty 사용).
+#    -y, --yes              대화형 질문 없이 기본값/옵션값으로 진행
+#
+#  실행하면 CT 번호·사양·포트를 대화형으로 물어봅니다(Enter = 기본값).
+#  파이프 실행(curl | bash)에서도 터미널이 있으면 질문합니다(/dev/tty 사용).
 #
 #  환경변수:
 #    VODR_CHAT=0|VODR_REENCODE=1|VODR_WATCH=1|VODR_PORT|VODR_VERSION|VODR_BRANCH
@@ -59,6 +67,7 @@ WATCH="${VODR_WATCH:-0}"
 RECREATE=0
 SKIP_INSTALL=0
 INSIDE=0
+ASSUME_YES=0
 URL_DEFAULT="https://jks8516.github.io/pve-scripts/pve-install-vodrecorder.sh"
 SCRIPT_URL="${VODR_SCRIPT_URL:-$URL_DEFAULT}"
 
@@ -76,6 +85,7 @@ while [[ $# -gt 0 ]]; do
     --watch)    WATCH=1; shift ;;
     --skip-install) SKIP_INSTALL=1; shift ;;
     --recreate-ct) RECREATE=1; shift ;;
+    -y|--yes)   ASSUME_YES=1; shift ;;
     --inside)   INSIDE=1; shift ;;
     *) echo "알 수 없는 옵션: $1"; exit 1 ;;
   esac
@@ -94,6 +104,30 @@ warn() { echo -e "${C_YELLOW}[!]${C_RESET} $*"; }
 info() { echo -e "${C_BLUE}[*]${C_RESET} $*"; }
 section() { echo; echo -e "${C_BLUE}══ $* ══${C_RESET}"; }
 
+# ── 대화형 프롬프트 (터미널에서만; -y/--yes나 터미널 없으면 기본값으로 건너뜀) ──
+# curl | bash로 실행해도 스크립트 표준입력이 파이프이므로 입력은 /dev/tty에서 받는다
+ASK=1
+[[ $ASSUME_YES -eq 1 ]] && ASK=0
+{ : >/dev/tty; } 2>/dev/null || ASK=0
+# ask <질문> <기본값> <결과를 넣을 변수명>  — Enter면 기본값 유지
+ask() {
+  local q="$1" def="$2" var="$3" ans
+  [[ $ASK -eq 1 ]] || return 0
+  read -r -p "  $q [${def}]: " ans </dev/tty || ans=""
+  [[ -n "$ans" ]] && printf -v "$var" '%s' "$ans"
+}
+# ask_yn <질문> <기본 1|0> <결과를 넣을 변수명>
+ask_yn() {
+  local q="$1" def="$2" var="$3" ans hint
+  [[ $ASK -eq 1 ]] || return 0
+  if [[ "$def" == 1 ]]; then hint="Y/n"; else hint="y/N"; fi
+  read -r -p "  $q [${hint}]: " ans </dev/tty || ans=""
+  case "${ans,,}" in
+    y|yes) printf -v "$var" '%s' 1 ;;
+    n|no)  printf -v "$var" '%s' 0 ;;
+  esac
+}
+
 # ============================================================================
 #  [호스트] LXC 생성 + 안에서 재실행
 # ============================================================================
@@ -101,10 +135,24 @@ host_mode() {
   local CT_NAME="vodrecorder"
 
   section "VODRecorder — PVE 설치"
-  [[ -n "$VMID" ]] || { VMID=210; info "CT ID 미지정 → 기본 $VMID 사용 (첫 인자로 변경 가능)"; }
+  [[ -n "$VMID" ]] || { VMID=210; [[ $ASK -eq 1 ]] || info "CT ID 미지정 → 기본 $VMID 사용 (첫 인자로 변경 가능)"; }
+
+  # 대화형 설정 (community-scripts 스타일, Enter = 기본값)
+  if [[ $ASK -eq 1 ]]; then
+    section "설정 입력"
+    ask "CT(LXC) 번호"            "$VMID"    VMID
+    ask "할당 코어 수"            "$CORES"   CORES
+    ask "할당 메모리 (MB)"        "$MEMORY"  MEMORY
+    ask "할당 디스크 (GB)"        "$DISK_GB" DISK_GB
+    ask "대시보드 포트"           "$PORT"    PORT
+    ask_yn "채팅 수집 워커를 포함할까요?" "$CHAT" CHAT
+  fi
 
   # CT ID 처리
   if pct status "$VMID" &>/dev/null; then
+    if [[ $RECREATE -eq 0 && $ASK -eq 1 ]]; then
+      ask_yn "CT $VMID이(가) 이미 있습니다 — 파기하고 재생성할까요? (아니면 설치/업데이트만)" 0 RECREATE
+    fi
     if [[ $RECREATE -eq 1 ]]; then
       warn "CT $VMID 존재 → --recreate-ct: 파기 후 재생성"
       pct stop "$VMID" 2>/dev/null || true
@@ -115,6 +163,13 @@ host_mode() {
       SKIP_INSTALL=0
     fi
   else
+    if [[ $ASK -eq 1 ]]; then
+      echo
+      info "CT $VMID | 코어 $CORES | 메모리 ${MEMORY}MB | 디스크 ${DISK_GB}G | 포트 $PORT | 채팅 $( ((CHAT)) && echo 포함 || echo 제외 )"
+      PROCEED=1
+      ask_yn "이대로 진행할까요?" 1 PROCEED
+      [[ $PROCEED -eq 1 ]] || { echo "중단했습니다"; exit 0; }
+    fi
     section "LXC 생성 (CT $VMID)"
     # CT 디스크 저장소 탐지 — 컨테이너 디스크(images/rootdir)를 담을 수 있는 것만
     if [[ -z "$CT_STORAGE" ]]; then
@@ -246,10 +301,10 @@ inside_mode() {
     cd "$BASE/repo"
     if [[ "$VER_TAG" == "$BRANCH" ]]; then
       git fetch --depth 1 origin "$BRANCH" >/dev/null 2>&1 || true
-      git checkout -q FETCH_HEAD 2>/dev/null || true
+      git checkout -q -f FETCH_HEAD 2>/dev/null || true
     else
       git fetch --depth 1 origin "refs/tags/$VER_TAG:refs/tags/$VER_TAG" >/dev/null 2>&1 || true
-      git checkout -q "$VER_TAG" 2>/dev/null || git checkout -q "origin/$BRANCH" 2>/dev/null || true
+      git checkout -q -f "$VER_TAG" 2>/dev/null || git checkout -q -f "origin/$BRANCH" 2>/dev/null || true
     fi
   fi
   cd "$BASE/repo"
@@ -260,25 +315,28 @@ inside_mode() {
   REMOTE_DEFAULT=${REMOTE_DEFAULT:-"$BRANCH"}
 
   section "폴더 + 권한 (컨테이너 UID 10001)"
-  PLATFORMS="chzzk youtube soop"
+  # compose.yaml의 상대 경로는 저장소 루트 기준: vodrecorder/{data,logs}/*, recordings/*
+  PLATFORMS="chzzk youtube cime"
+  mkdir -p "$BASE/repo/vodrecorder/data/hub" "$BASE/repo/vodrecorder/logs/hub"
   for p in $PLATFORMS; do
-    mkdir -p "$BASE/data/$p" "$BASE/tmp/$p"
+    mkdir -p "$BASE/repo/vodrecorder/data/$p" "$BASE/repo/vodrecorder/logs/$p" "$BASE/repo/recordings/$p"
   done
-  [[ $CHAT -eq 1 ]] && { mkdir -p "$BASE/chatq" "$BASE/chat"; chmod 700 "$BASE/chatq" "$BASE/chat"; }
-  chown -R 10001:10001 "$BASE/data" "$BASE/tmp" "$BASE/chatq" "$BASE/chat" 2>/dev/null || true
+  [[ $CHAT -eq 1 ]] && { mkdir -p "$BASE/repo/chatq" "$BASE/repo/chat"; chmod 700 "$BASE/repo/chatq" "$BASE/repo/chat"; }
+  chown -R 10001:10001 "$BASE/repo/vodrecorder" "$BASE/repo/recordings" "$BASE/repo/chatq" "$BASE/repo/chat" 2>/dev/null || true
   ok "폴더 준비 완료"
 
-  section ".env — 시크릿 생성"
-  if [[ -f "$BASE/repo/.env" ]] && grep -q '^LINK_SECRET_KEY=' "$BASE/repo/.env" 2>/dev/null; then
+  section ".env — 플랫폼 링크 시크릿 생성"
+  if [[ -f "$BASE/repo/.env" ]] && grep -q '^LINK_SECRET_CHZZK=' "$BASE/repo/.env" 2>/dev/null; then
     ok "이미 .env 존재 → 유지"
   else
     umask 077
     {
-      echo "LINK_SECRET_KEY=$(openssl rand -hex 32)"
-      echo "LINK_SECRET_FINGERPRINT=$(openssl rand -hex 16)"
+      for p in CHZZK YOUTUBE CIME; do
+        echo "LINK_SECRET_$p=$(openssl rand -hex 32)"
+      done
     } > "$BASE/repo/.env"
     umask 022
-    ok ".env 생성"
+    ok ".env 생성 (플랫폼별 링크 시크릿 3종)"
   fi
 
   section "compose — 포트 열기"
@@ -361,7 +419,7 @@ EOF
 === VODRecorder 설치 보고서 ===
 버전:            $VER_TAG
 컨테이너:        hub $PLATFORMS$([[ $CHAT -eq 1 ]] && echo ' chat(worker)')$([[ $REENCODE -eq 1 ]] && echo ' reencode')$([[ $WATCH -eq 1 ]] && echo ' watch')
-데이터:          $BASE/data/{chzzk,youtube,soop} (채팅: $BASE/chat)
+데이터:          $BASE/repo/recordings/<플랫폼>/ (설정: $BASE/repo/vodrecorder, 채팅: $BASE/repo/chat)
 대시보드:        http://$(hostname -I 2>/dev/null | awk '{print $1}'):$PORT
 EOF
   if [[ -n "$CODE" ]]; then
