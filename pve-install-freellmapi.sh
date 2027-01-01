@@ -19,7 +19,7 @@
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.19"
+readonly SCRIPT_VERSION="2027-01-02.20"
 
 # ==========================================
 # Colors & Messages (community-scripts 방식)
@@ -32,8 +32,16 @@ function cleanup_traps() {
     if [[ -n "$SPIN_PID" ]]; then
         kill "$SPIN_PID" 2>/dev/null || true
         wait "$SPIN_PID" 2>/dev/null || true
-        echo -ne "$CLEAR_LINE"
+        SPIN_PID=""
     fi
+    # SPIN_PID 에 잡히지 않고 새고 남은 스피너가 있으면 정리
+    # (msg_info 가 중복 호출되면 이전 PID 가 덮어써져 고아가 된다)
+    local p
+    for p in $(jobs -p); do
+        kill "$p" 2>/dev/null || true
+        wait "$p" 2>/dev/null || true
+    done
+    echo -ne "$CLEAR_LINE"
 }
 
 # community-scripts의 catch_errors 상당: 실패 지점을 알려주고 끝낸다
@@ -57,6 +65,13 @@ function spinner() {
 }
 
 function msg_info() {
+    # 이미 도는 스피너가 있으면 먼저 죽인다. 안 그러면 PID 가 덮어써져서
+    # 설치 종료 후에도 터미널에 계속 빙글빙글 찍히는 고아 프로세스가 된다.
+    if [[ -n "$SPIN_PID" ]]; then
+        kill "$SPIN_PID" 2>/dev/null || true
+        wait "$SPIN_PID" 2>/dev/null || true
+        SPIN_PID=""
+    fi
     echo -ne "${YELLOW} i $1 ${RESET}"
     (spinner) 2>/dev/null &
     SPIN_PID=$!
