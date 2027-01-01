@@ -19,7 +19,7 @@
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.10"
+readonly SCRIPT_VERSION="2027-01-02.11"
 
 # ==========================================
 # Colors & Messages (community-scripts 방식)
@@ -189,10 +189,40 @@ function parse_storage_cfg() {
     ' /etc/pve/storage.cfg 2>/dev/null
 }
 
-# 저장소 이름만 ROOTFS_STORE에 담는다. pct에는 "--storage <이름> --rootfs <용량>G"로
-# 넘기는데, 이 형식만 dir/nfs에서도 합법이다(dir 저장소에 "nas:8G"는 볼륨명 파싱 오류).
+# 저장소 정의가 아니라 "실제로 이 노드에서 돌고 있는 CT"의 rootfs를 참고해
+# 저장소를 고른다. 그 저장소는 이 노드에서 볼륨 생성이 확실히 가능하다는 뜻이고
+# (GUI로 만든 기존 CT들이 모두 거기 있다) pvesm이 망가져도 동작한다.
+function store_from_running_cts() {
+    local self f node store best count
+    self=$(hostname)
+    declare -A seen=()
+    for f in /etc/pve/lxc/*.conf; do
+        [[ -f "$f" ]] || continue
+        node=$(sed -n 's/^node: //p' "$f" | head -n1)
+        [[ "$node" == "$self" ]] || continue
+        store=$(sed -n 's/^rootfs: \(volume=\)\{0,1\}\([A-Za-z0-9._-]\+\):.*/\2/p' "$f" | head -n1)
+        [[ -n "$store" ]] || continue
+        # 저장소 정의가 아직 살아 있어야 한다
+        grep -qE "^[a-z]+: ${store}( |$)" /etc/pve/storage.cfg 2>/dev/null || continue
+        seen[$store]=$(( ${seen[$store]:-0} + 1 ))
+    done
+    best=""; count=0
+    for store in "${!seen[@]}"; do
+        (( ${seen[$store]} > count )) && { best="$store"; count=${seen[$store]}; }
+    done
+    [[ -n "$best" ]] && { echo "$best"; return 0; }
+    return 1
+}
+
+# 저장소 이름만 ROOTFS_STORE에 담는다. pct에는 community-scripts가 쓰는 "저장소:용량GB"
+# 축약 형식("--rootfs nas:8")으로 넘긴다. 맨 숫자만 주면 기본 저장소에서 볼륨명을
+# 파싱하려 해 dir/nfs에서 오류가 나므로 저장소 접두사를 반드시 붙인다.
 function pick_rootfs() {
     local name type dir_fallback="" lvm_fallback=""
+
+    # 0차: 이 노드 기존 CT들이 이미 쓰는 저장소 (가장 확실한 선택)
+    ROOTFS_STORE=$(store_from_running_cts 2>/dev/null) || true
+    [[ -n "$ROOTFS_STORE" ]] && return 0
 
     while read -r name type; do
         case "$type" in
@@ -489,17 +519,20 @@ run_host() {
         # pct create는 호출자 umask로 템플릿을 추출한다. umask가 까다로운(027) 셸에서
         # 실행하면 컨테이너 /etc가 750이 되어 컨테이너 내부 apt가 깨진다.
         # 호출 동안만 022로 되돌린다 (community-scripts의 _pct_create와 동일).
-        # || 로 rc를 받아야 set -e에 죽지 않고 create_log를 보여줄 수 있다.
-        local opts=(--unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM"
-            --swap 512 --storage "$ROOTFS_STORE" --rootfs "${DISK}G"
-            --net0 name=eth0,bridge=vmbr0,ip=dhcp
-            --description "FreeLLMAPI - OpenAI 호환 무료 LLM API 프록시" --onboot 1)
+        # rootfs는 community-scripts가 수천 대의 노드(dir/nfs 포함)에서 써 온
+        # "저장소:용량" 축약 형식. 맨 용량만 주면 볼륨명 파싱 오류가 난다(v.10 실패 원인).
         local create_log="/tmp/freellmapi-create-$$.log"
         local prev rc
         prev=$(umask)
-        umask 022
+
         rc=0
-        pct create "$CTID" "local:vztmpl/${template}" "${opts[@]}" >"$create_log" 2>&1 || rc=$?
+        umask 022
+        pct create "$CTID" "local:vztmpl/${template}" \
+            --unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM" --swap 512 \
+            --rootfs "${ROOTFS_STORE}:${DISK}" \
+            --net0 name=eth0,bridge=vmbr0,ip=dhcp \
+            --description "FreeLLMAPI - OpenAI 호환 무료 LLM API 프록시" --onboot 1 \
+            >"$create_log" 2>&1 || rc=$?
         umask "$prev"
         if [[ $rc -ne 0 ]]; then
             if grep -qiE 'already exists|already in use' "$create_log"; then
@@ -509,7 +542,12 @@ run_host() {
                 msg_warn "CT $old_ctid 를 다른 프로세스가 선점했습니다. CT $CTID 으로 재시도"
                 umask 022
                 rc=0
-                pct create "$CTID" "local:vztmpl/${template}" "${opts[@]}" >"$create_log" 2>&1 || rc=$?
+                pct create "$CTID" "local:vztmpl/${template}" \
+                    --unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM" --swap 512 \
+                    --rootfs "${ROOTFS_STORE}:${DISK}" \
+                    --net0 name=eth0,bridge=vmbr0,ip=dhcp \
+                    --description "FreeLLMAPI - OpenAI 호환 무료 LLM API 프록시" --onboot 1 \
+                    >"$create_log" 2>&1 || rc=$?
                 umask "$prev"
                 [[ $rc -ne 0 ]] && {
                     cat "$create_log"
