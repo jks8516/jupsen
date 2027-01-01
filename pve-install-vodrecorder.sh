@@ -180,11 +180,18 @@ host_mode() {
 
   section "LXC 안에서 설치 실행"
   local ENVSTR="VODR_CT_ID=$VMID VODR_CHAT=$CHAT VODR_REENCODE=$REENCODE VODR_WATCH=$WATCH VODR_PORT=$PORT VODR_VERSION=$VERSION VODR_BRANCH=$BRANCH VODR_SCRIPT_URL=$SCRIPT_URL"
-  # 이 스크립트 자체를 pipe로 넘기면 원격 URL 없이도 동작
-  if [[ -f "$0" && "$0" != "bash" ]]; then
-    pct exec "$VMID" -- env $ENVSTR bash -s -- --inside < "$0"
-  else
-    pct exec "$VMID" -- env $ENVSTR bash -c "curl -fsSL '$SCRIPT_URL' | bash -s -- --inside"
+  # 스크립트 자체를 pipe로 컨테이너에 주입 (curl|bash로 실행돼 $0가 파일이 아닐 수 있음 —
+  # 호스트에서 자체 복사본을 만들어 씀. 신규 컨테이너엔 curl이 없어 컨테이너 내 재다운로드는 실패한다)
+  local SELF_FILE="$0"
+  if [[ ! -f "$SELF_FILE" || "$SELF_FILE" == "bash" ]]; then
+    SELF_FILE=$(mktemp /tmp/vodrecorder-install.XXXXXX.sh)
+    curl -fsSL "$SCRIPT_URL" -o "$SELF_FILE" \
+      || { echo "스크립트 자체 다운로드 실패: $SCRIPT_URL — 파일을 받아 실행하세요"; exit 1; }
+  fi
+  if ! pct exec "$VMID" -- env $ENVSTR bash -s -- --inside < "$SELF_FILE"; then
+    echo
+    echo "컨테이너 내 설치가 실패했습니다. 로그: pct exec $VMID -- tail -60 /opt/vodrecorder/install.log"
+    exit 1
   fi
 
   local ip
