@@ -453,7 +453,7 @@ run_host() {
         if [[ -z "$template" ]]; then
             msg_info "Debian 12 템플릿 다운로드 중"
             template=$(pveam available 2>/dev/null | awk '$2 ~ /^debian-12-standard/ {print $2}' | tail -n1)
-            [[ -n "$template" ]] || msg_error "Debian 12 템플릿 목록을 받았습니다. 'pveam update' 후 다시 실행하세요"
+            [[ -n "$template" ]] || msg_error "Debian 12 템플릿 목록을 받지 못했습니다. 'pveam update' 후 다시 실행하세요"
             pveam download local "$template" >/dev/null 2>&1 \
                 || msg_error "템플릿 다운로드 실패: $template (수동: pveam download local $template)"
         fi
