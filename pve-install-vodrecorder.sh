@@ -120,7 +120,7 @@ host_mode() {
     if [[ -z "$CT_STORAGE" ]]; then
       local DISK_CANDS
       DISK_CANDS=$( { pvesm status -content images 2>/dev/null; pvesm status -content rootdir 2>/dev/null; } \
-        | awk 'NR>1 && $2=="active"{print $1}' | sort -u)
+        | awk 'NR>1 && $3=="active"{print $1}' | sort -u)
       for s in local-lvm local-zfs $DISK_CANDS; do
         if grep -qx "$s" <<<"$DISK_CANDS"; then CT_STORAGE="$s"; break; fi
       done
@@ -128,7 +128,7 @@ host_mode() {
     [[ -n "$CT_STORAGE" ]] || { echo "컨테이너 디스크를 담을 수 있는 저장소가 없습니다 (--ct-storage 지정)"; exit 1; }
     # 템플릿(vztmpl) 저장소 탐지 — 보통 local (CT 디스크 저장소와 달라도 됨)
     local TPL_CANDS TPL_STORAGE
-    TPL_CANDS=$(pvesm status -content vztmpl 2>/dev/null | awk 'NR>1 && $2=="active"{print $1}')
+    TPL_CANDS=$(pvesm status -content vztmpl 2>/dev/null | awk 'NR>1 && $3=="active"{print $1}')
     if grep -qx local <<<"$TPL_CANDS"; then TPL_STORAGE=local; else TPL_STORAGE=$(head -1 <<<"$TPL_CANDS"); fi
     [[ -n "$TPL_STORAGE" ]] || { echo "vztmpl(템플릿) 저장소가 없습니다"; exit 1; }
     # Debian 템플릿 탐지(12/3 standard, 최신) — 없으면 pveam으로 receive
