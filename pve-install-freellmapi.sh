@@ -616,6 +616,8 @@ run_host() {
             "${SCRIPT_URL:-}"
             "https://raw.githubusercontent.com/jupsen/pve-scripts/main/pve-install-freellmapi.sh?v=$(date +%s%N)"
             "https://jupsen.github.io/pve-scripts/pve-install-freellmapi.sh?v=$(date +%s%N)"
+            "https://raw.githubusercontent.com/jks8516/pve-scripts/main/pve-install-freellmapi.sh?v=$(date +%s%N)"
+            "https://jks8516.github.io/pve-scripts/pve-install-freellmapi.sh?v=$(date +%s%N)"
         )
         local u
         for u in "${urls[@]}"; do
