@@ -114,17 +114,32 @@ if [[ ! "$CTID" =~ ^[0-9]+$ ]]; then
     msg_error "CTID는 숫자여야 합니다: '$CTID'"
 fi
 
-# CT가 이 스크립트로 만든 FreeLLMAPI용인지 확인 (description 마크 또는 설치 흔적)
+# CT가 클러스터 전체 기준으로 존재하는지 (/etc/pve는 공유되므로 모든 노드에서 보임).
+# pct status는 로컬 노드만 보기 때문에 클러스터 환경에선 존재 확인에 쓰면 안 된다.
+function ct_exists() {
+    [[ -f "/etc/pve/lxc/$1.conf" || -f "/etc/pve/qemu-server/$1.conf" ]]
+}
+
+# CT가 속한 노드 이름 (/etc/pve 심링크 실체 경로에서 추출)
+function ct_node() {
+    basename "$(dirname "$(dirname "$(readlink -f "/etc/pve/lxc/$1.conf")")")"
+}
+
+# CT가 이 스크립트로 만든 FreeLLMAPI용인지 확인 (description/mp 마크 또는 설치 흔적)
 function is_freellmapi_ct() {
-    pct config "$1" 2>/dev/null | grep -qi 'freellmapi' && return 0
-    pct status "$1" 2>/dev/null | grep -q 'running' && pct exec "$1" -- test -d /etc/freellmapi 2>/dev/null && return 0
+    local conf="/etc/pve/lxc/$1.conf"
+    [[ -f "$conf" ]] || return 1
+    grep -qi 'freellmapi' "$conf" && return 0
+    if [[ "$(ct_node "$1")" == "$(hostname)" ]] && pct status "$1" 2>/dev/null | grep -q running; then
+        pct exec "$1" -- test -d /etc/freellmapi 2>/dev/null && return 0
+    fi
     return 1
 }
 
-# 그 번호부터 비어 있는 다음 CTID 찾기
+# 그 번호부터 비어 있는 다음 CTID 찾기 (클러스터 기준, VM ID도 피함)
 function next_free_ctid() {
     local id="$1"
-    while pct status "$id" &>/dev/null; do
+    while ct_exists "$id" || [[ -f "/etc/pve/qemu-server/$id.conf" ]]; do
         id=$((id + 1))
     done
     echo "$id"
@@ -288,11 +303,16 @@ run_host() {
 
     # 기본 CTID가 다른 용도의 컨테이너와 충돌하면 자동으로 빈 번호를 고른다.
     # (이 스크립트로 만든 CT면 재실행으로 보고 그대로 재사용)
-    if pct status "$CTID" &>/dev/null && ! is_freellmapi_ct "$CTID" && [[ "$CTID_SET" -eq 0 ]]; then
+    if ct_exists "$CTID" && ! is_freellmapi_ct "$CTID" && [[ "$CTID_SET" -eq 0 ]]; then
         local new_id
         new_id=$(next_free_ctid "$((CTID + 1))")
         echo -e "  ${YELLOW}CT $CTID 은 다른 용도의 컨테이너입니다. 빈 번호 ${new_id} 을(를) 사용합니다.${RESET}"
         CTID="$new_id"
+    fi
+
+    # 재사용하는 컨테이너는 이 노드에 있어야 한다 (pct exec/pct start는 로컬 실행)
+    if ct_exists "$CTID" && [[ "$(ct_node "$CTID")" != "$(hostname)" ]]; then
+        msg_error "CT $CTID 은 $(ct_node "$CTID") 노드의 컨테이너입니다. 그 노드에서 스크립트를 실행하세요"
     fi
 
     echo ""
@@ -300,7 +320,7 @@ run_host() {
     echo ""
 
     # --- LXC 생성 (없을 때만) ---
-    if ! pct status "$CTID" &>/dev/null; then
+    if ! ct_exists "$CTID"; then
         msg_info "LXC 컨테이너 생성 중 (CT $CTID)"
         local template
         template=$(pveam available --section local 2>/dev/null | awk '$2 ~ /debian-12/ {print $2}' | tail -n1)
