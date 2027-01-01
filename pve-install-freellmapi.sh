@@ -19,7 +19,7 @@
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.16"
+readonly SCRIPT_VERSION="2027-01-02.17"
 
 # ==========================================
 # Colors & Messages (community-scripts 방식)
@@ -297,6 +297,7 @@ https://download.docker.com/linux/debian bookworm stable" \
         msg_info "Docker 저장소 드라이버 overlay2로 복구"
         rm -f /etc/docker/daemon.json
     fi
+    systemctl reset-failed docker 2>/dev/null || true
     if ! systemctl enable --now docker; then
         msg_info "Docker 시작 실패 — vfs 드라이버로 재시도"
         mkdir -p /etc/docker
@@ -350,19 +351,29 @@ https://download.docker.com/linux/debian bookworm stable" \
         ghcr.io/tashfeenahmed/freellmapi:latest &>/dev/null
     msg_ok "컨테이너 시작"
 
+    # 헬스체크: /v1/models는 키가 없으면 401을 줄 수 있으므로 응답 자체가 오면
+    # 기동한 것으로 본다. 이후 키를 실어서 실제 인증 통과 여부를 확인한다.
     msg_info "헬스체크 대기 중"
-    local ok=0
+    local ok=0 code=""
     for _ in $(seq 1 30); do
-        if curl -sf "http://127.0.0.1:${FLLM_PORT}/v1/models" &>/dev/null; then
+        code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' \
+            "http://127.0.0.1:${FLLM_PORT}/v1/models" 2>/dev/null || true)
+        if [[ -n "$code" && "$code" != 000 ]]; then
             ok=1
             break
         fi
         sleep 2
     done
-    if [[ $ok -eq 1 ]]; then
-        msg_ok "헬스체크 통과"
+    if [[ $ok -eq 1 ]] && curl -sf "http://127.0.0.1:${FLLM_PORT}/v1/models" \
+        -H "Authorization: Bearer $key" &>/dev/null; then
+        msg_ok "헬스체크 통과 (인증 포함)"
+    elif [[ $ok -eq 1 ]]; then
+        msg_ok "컨테이너 응답 확인 (HTTP $code)"
     else
-        msg_error "컨테이너가 응답하지 않습니다: docker logs freellmapi"
+        echo -e "${CYAN}--- docker ps / 로그 마지막 20행 ---${RESET}"
+        docker ps -a --filter name=freellmapi 2>&1 | head -n 5
+        docker logs --tail 20 freellmapi 2>&1 | tail -n 20
+        msg_error "컨테이너가 응답하지 않습니다 (위 로그 참고)"
     fi
 
     # cron: 재부팅 후에도 자동 시작되도록 (restart: unless-stopped 보조)
@@ -614,7 +625,7 @@ run_host() {
             map_uid=$(pct config "$CTID" | awk '/^lxc.idmap: u 0 /{print $4; exit}')
             map_uid=${map_uid:-100000}
             chown "$map_uid:$map_uid" "$mp_dir" 2>/dev/null || true
-            pct set "$CTID" --"$mp_slot" "${mp_dir},mp=/var/lib/docker,acl=1,dump=0" || true
+            pct set "$CTID" --"$mp_slot" "${mp_dir},mp=/var/lib/docker,acl=1,backup=0" || true
             mp_changed=1
         else
             msg_warn "빈 마운트 슬롯이 없어 /var/lib/docker를 별도 저장소에 붙이지 못합니다"
