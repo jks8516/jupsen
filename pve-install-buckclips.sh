@@ -71,7 +71,7 @@ function run_pct_create() {
     return "$rc"
 }
 
-readonly SCRIPT_VERSION="2027-01-03.6"
+readonly SCRIPT_VERSION="2027-01-03.7"
 readonly APP_DIR="/opt/buckclips"
 readonly APP_REPO="https://github.com/jks8516/buckclips.git"
 readonly APP_TARBALL="https://github.com/jks8516/buckclips/archive/refs/heads/main.tar.gz"
@@ -379,6 +379,33 @@ function install_native_pkgs() {
         msg_error "ffmpeg 설치 실패 (apt를 확인하세요)"
     msg_ok "ffmpeg · fontconfig"
 
+    # doctor의 최소 요구가 ffmpeg 6+ (ADR 0019)인데 Debian 12 apt 한계는 5.1.9다.
+    # 공식 Docker 이미지는 기반이 Debian 13(ffmpeg 7)이라 통과하는 차이 — 12에서는
+    # libass 포함 정적 빌드(BtbN)를 /usr/local/bin에 깔아 5.1을 우선하게 한다.
+    local fmv
+    fmv=$(ffmpeg -version 2>/dev/null | head -n1 | grep -oE 'version [0-9]+' | grep -oE '[0-9]+' || true)
+    if [[ -z "$fmv" || "$fmv" -lt 6 ]]; then
+        local arch
+        case "$(uname -m)" in
+            x86_64) arch="linux64" ;;
+            aarch64) arch="linuxarm64" ;;
+            *) arch="" ;;
+        esac
+        if [[ -n "$arch" ]]; then
+            msg_info "ffmpeg 6+ 설치 중 (Debian 12는 5.1이 한계 — 정적 빌드로 대체)"
+            local furl="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-${arch}-gpl.tar.xz"
+            if curl -fsSL --retry 3 --connect-timeout 10 "$furl" -o /tmp/ffmpeg-static.tar.xz && \
+                    tar xJf /tmp/ffmpeg-static.tar.xz -C /tmp; then
+                install -m 755 "/tmp/ffmpeg-master-latest-${arch}-gpl/bin/ffmpeg" /usr/local/bin/ffmpeg
+                install -m 755 "/tmp/ffmpeg-master-latest-${arch}-gpl/bin/ffprobe" /usr/local/bin/ffprobe
+                msg_ok "ffmpeg 정적 빌드 ($(ffmpeg -version | head -n1 | awk '{print $3}'))"
+            else
+                msg_warn "ffmpeg 6+ 정적 빌드 다운로드 실패 — apt의 5.1로 진행 (일부 렌더링 제한 가능)"
+            fi
+            rm -rf /tmp/ffmpeg-static.tar.xz "/tmp/ffmpeg-master-latest-${arch}-gpl"
+        fi
+    fi
+
     # Node 22 (NodeSource): 디스트로 패키지는 18이라 UI 빌드(Next 16)에 너무 구식
     if ! node --version 2>/dev/null | grep -qE '^v(2[2-9]|[3-9][0-9])'; then
         msg_info "Node 22 설치 중 (NodeSource)"
@@ -511,7 +538,7 @@ run_inside() {
     msg_ok "시스템 갱신"
 
     msg_info "필수 패키지 설치 중"
-    apt-get install -y ca-certificates curl git gnupg cron openssl iputils-ping unzip &>/dev/null
+    apt-get install -y ca-certificates curl git gnupg cron openssl iputils-ping unzip xz-utils &>/dev/null
     msg_ok "필수 패키지"
 
     if [[ "$MODE" == "docker" ]]; then
