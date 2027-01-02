@@ -20,7 +20,7 @@
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.2"
+readonly SCRIPT_VERSION="2027-01-02.3"
 readonly APP_DIR="/opt/chitube"
 readonly APP_REPO="https://github.com/aodrha03/chitube.git"
 readonly APP_TARBALL="https://github.com/aodrha03/chitube/archive/refs/heads/main.tar.gz"
@@ -599,6 +599,7 @@ run_host() {
         umask 022
         pct create "$CTID" "local:vztmpl/${template}" \
             --unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM" --swap 512 \
+            --hostname "chitube-${CTID}" \
             --rootfs "${ROOTFS_STORE}:${DISK}" \
             --net0 name=eth0,bridge=${BRIDGE:-vmbr0},ip=dhcp \
             --description "ChiTube - 유튜브·치지직 자동 다운로더" --onboot 1 \
@@ -613,6 +614,7 @@ run_host() {
                 rc=0
                 pct create "$CTID" "local:vztmpl/${template}" \
                     --unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM" --swap 512 \
+                    --hostname "chitube-${CTID}" \
                     --rootfs "${ROOTFS_STORE}:${DISK}" \
                     --net0 name=eth0,bridge=${BRIDGE:-vmbr0},ip=dhcp \
                     --description "ChiTube - 유튜브·치지직 자동 다운로더" --onboot 1 \
@@ -636,6 +638,7 @@ run_host() {
     # 리소스 설정 재적용 (생성된 컨테이너에도)
     msg_info "리소스 설정 적용 중"
     pct set "$CTID" --cores "$CORES" --memory "$RAM" --onboot 1 \
+        --hostname "chitube-${CTID}" \
         --description "ChiTube - 유튜브·치지직 자동 다운로더" 2>/dev/null || true
 
     # Docker 데이터와 받은 영상을 호스트 디렉터리에 둔다 (CT 파괴/재설치로부터 보호).
@@ -693,11 +696,24 @@ run_host() {
     local rc=0
     pct exec "$CTID" -- bash -s -- "${inject[@]}" <"$self" || rc=$?
     if [[ $rc -eq 0 ]]; then
+        # IP를 호스트에서 직접 조회 (dnsmasq → 실패 시 CT 안 ip 명령)
+        local ip=""
+        ip=$(pct exec "$CTID" -- hostname -I 2>/dev/null | awk '{print $1}') || true
+        if [[ -z "$ip" ]]; then
+            ip=$(pct exec "$CTID" -- ip -4 -o addr show scope global 2>/dev/null \
+                | awk '{print $4}' | cut -d/ -f1 | grep -v '^127\.' | head -n1) || true
+        fi
         echo ""
-        echo -e "${GREEN}✔ 설치 절차 종료 (CT ${CTID})${RESET}"
-        echo -e "${CYAN}  웹 화면: pct exec $CTID -- hostname -I 로 IP 확인 후 http://IP:${CHITUBE_PORT}${RESET}"
-        # mp로 빠져나온 downloads는 CT 설정에 반영되어 있으므로 호스트 경로도 안내
-        echo -e "${CYAN}  영상(호스트): /var/lib/vz/chitube-${CTID}-downloads${RESET}"
+        echo -e "${GREEN}══════════════════════════════════════════════════${RESET}"
+        echo -e "${GREEN}  ✔ ChiTube 설치 완료 (CT ${CTID} chitube-${CTID})${RESET}"
+        echo -e "${GREEN}══════════════════════════════════════════════════${RESET}"
+        if [[ -n "$ip" ]]; then
+            echo -e "  ${YELLOW}웹 화면:${RESET}  http://${ip}:${CHITUBE_PORT}"
+        else
+            echo -e "  ${YELLOW}웹 화면:${RESET}  http://CT-IP:${CHITUBE_PORT} ${YELLOW}(IP 조회 실패 — GUI 요약 탭에서 확인)${RESET}"
+        fi
+        echo -e "  ${CYAN}영상(호스트):  /var/lib/vz/chitube-${CTID}-downloads${RESET}"
+        echo -e "  ${CYAN}업데이트:     같은 명령 재실행 (git pull + 재빌드)${RESET}"
     fi
     return $rc
 }
