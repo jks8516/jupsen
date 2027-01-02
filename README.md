@@ -8,6 +8,7 @@
 | --- | --- |
 | [pve-install-freellmapi.sh](pve-install-freellmapi.sh) | [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi)(무료 LLM 통합 게이트웨이)를 LXC 네이티브(systemd)로 설치, `--docker`로 컨테이너 모드 (포트 8080) |
 | [pve-install-chitube.sh](pve-install-chitube.sh) | [ChiTube](https://github.com/aodrha03/chitube)(유튜브·치지직 자동 다운로더/녹화기)를 LXC 네이티브(systemd)로 설치, `--docker`로 Docker Compose 모드 (포트 8945) |
+| [pve-install-buckclips.sh](pve-install-buckclips.sh) | [buckclips](https://github.com/jks8516/buckclips)(한글 AI 숏클립 공장 — 유튜브·치지직 VOD)를 LXC 네이티브(systemd)로 설치 (포트 8765) |
 
 ## FreeLLMAPI 설치 가이드
 
@@ -180,6 +181,87 @@ systemctl restart chitube         # 재시작 (docker 모드는 docker compose r
 > 참고: 치튜브 웹 화면은 기본 비밀번호가 없습니다. 집 안 네트워크에서만 쓰거나
 > `CHITUBE_PASSWORD`를 지정하세요.
 
+## buckclips 설치 가이드
+
+[buckclips](https://github.com/jks8516/buckclips)(게임 방송·유튜브·치지직 VOD를 AI로
+숏클립으로 만들어 주는 로컬 클립 공장)를 같은 규약으로 설치합니다. PVE 호스트에서
+실행하면 **LXC 컨테이너를 만들고 컨테이너 안에서 스스로 다시 실행**되어 설치 전체를
+끝냅니다. 기본 설치 소스는 한글 UI + 치지직 지원이 들어간 포크
+(`jks8516/buckclips`, `feat/ko-i18n-chzzk` 브랜치)입니다.
+
+### 설치 (PVE 호스트 셸)
+
+```bash
+bash -c "$(curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-buckclips.sh)"
+```
+
+실행하면 whiptail 화면으로 CTID / 디스크 / CPU / RAM / 웹 포트를 묻습니다.
+Enter만 누르면 기본값(디스크 24GB / 4코어 / 4096MB / 포트 8765)으로 진행되고,
+저장소 자동 인식 등 LXC 생성 방식은 ChiTube 가이드와 동일합니다. 컨테이너 이름은
+`buckclips`로 붙습니다(다른 CT가 같은 이름을 이미 쓰면 `buckclips-CTID`로 자동 폴백).
+질문 없이 바로 설치하려면 `--yes`를 붙이세요.
+
+설치가 끝나면 다음이 출력됩니다.
+
+```
+buckclips 설치 완료
+  웹 화면:       http://컨테이너IP:8765
+  데이터(호스트): /var/lib/vz/buckclips-컨테이너ID-data
+```
+
+브라우저로 `http://컨테이너IP:8765`를 열고 ⚙️ 설정에서 LLM API 키(OpenRouter 등
+1개면 충분)를 등록하면 바로 쓸 수 있습니다. 코드·데이터 전체(`.venv`·`.env`·
+`buckclips-data` 프로젝트 폴더 포함)는 호스트 `/var/lib/vz/buckclips-CTID-data`에
+바인드 마운트되어 **LXC를 파괴·재설치해도 프로젝트와 클립이 남습니다.**
+`--no-bind`를 붙이면 CT 디스크 안에만 저장합니다.
+
+처음 전사를 돌리면 Whisper 모델(약 1.6GB)이 내려받고, 첫 웹 화면 접속 시 UI 빌드로
+몇 분 걸릴 수 있습니다. GPU(NVIDIA)를 붙이려면 CT에 GPU를 패스스루한 뒤
+`pct enter CTID && cd /opt/buckclips && uv sync --extra cuda`를 하세요.
+
+### 옵션
+
+| 환경변수 | 기본값 | 설명 |
+| --- | --- | --- |
+| `CTID` | 자동 | 컨테이너 ID (지정 시 해당 컨테이너 재사용/업데이트) |
+| `BUCKCLIPS_REPO` / `--repo` | `jks8516/buckclips.git` | 설치 소스 리포지토리 |
+| `BUCKCLIPS_BRANCH` / `--branch` | `feat/ko-i18n-chzzk` | 브랜치 |
+| `BUCKCLIPS_PORT` / `--port` | `8765` | 웹 포트 |
+| `STORAGE` | 자동 | rootfs 저장소 |
+| `BRIDGE` | `vmbr0` | 컨테이너 브리지 |
+| `--disk` / `--cores` / `--ram` | `24` / `4` / `4096` | 사양 |
+| `ASK` | `1` | `0` = 질문 생략·기본값 진행 (`--yes`) |
+| `SCRIPT_URL` | GitHub raw | 재주입 시 스크립트를 다시 받아올 URL |
+
+```bash
+# 무대화 설치 (CT 201, 디스크 48GB)
+CTID=201 bash -c "$(curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-buckclips.sh)" -- --yes --disk 48
+```
+
+### 이미 있는 LXC 안에서 설치만
+
+```bash
+curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-buckclips.sh | bash -s -- --inside
+```
+
+### 운영
+
+```bash
+pct enter CTID
+journalctl -u buckclips -f        # 로그
+systemctl restart buckclips       # 재시작
+uv run buckclips doctor           # 환경 점검
+```
+
+### 업데이트
+
+같은 인스톨러 명령을 다시 실행하면 됩니다. 기존 컨테이너를 재사용하고 `git reset`
++ `uv sync`로 앱이 갱신되며, `.env`와 `buckclips-data`(프로젝트·클립·모델)는 그대로
+남습니다. 웹 UI 우측 위의 **한글/EN 토글**로 언어를 바꿀 수 있습니다.
+
+> 참고: buckclips에는 로그인이 없습니다. 같은 네트워크 사용자는 모두 클립 공장을
+> 쓸 수 있으니 집 안 네트워크에서만 공개하세요.
+
 ## 저장소 구조
 
 GitHub Pages는 main 브랜치 루트를 그대로 서빙합니다 (빌드 불필요).
@@ -188,6 +270,7 @@ GitHub Pages는 main 브랜치 루트를 그대로 서빙합니다 (빌드 불�
 index.html                   # 소개 + 명령어 복사 페이지
 pve-install-freellmapi.sh    # FreeLLMAPI 스크립트 본체 (Pages에서 서빙 = README의 설치 URL)
 pve-install-chitube.sh       # ChiTube 스크립트 본체
+pve-install-buckclips.sh     # buckclips 스크립트 본체
 README.md
 ```
 
