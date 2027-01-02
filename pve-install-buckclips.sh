@@ -71,7 +71,7 @@ function run_pct_create() {
     return "$rc"
 }
 
-readonly SCRIPT_VERSION="2027-01-03.5"
+readonly SCRIPT_VERSION="2027-01-03.6"
 readonly APP_DIR="/opt/buckclips"
 readonly APP_REPO="https://github.com/jks8516/buckclips.git"
 readonly APP_TARBALL="https://github.com/jks8516/buckclips/archive/refs/heads/main.tar.gz"
@@ -319,6 +319,8 @@ function pick_rootfs() {
 # 네이티브 설치물(venv, 실행 래퍼, systemd 유닛)은 그 자리에 둔 채 나머지만 지운다
 function clear_app_dir() {
     [[ -d "$APP_DIR" ]] || { mkdir -p "$APP_DIR"; return 0; }
+    # 실패한 git clone의 .git은 하위 디렉터리가 읽기 전용이라 chmod 없이 rm이 실패한다
+    chmod -R u+w "$APP_DIR" 2>/dev/null || true
     find "$APP_DIR" -mindepth 1 -maxdepth 1 \
         ! -name projects ! -name cache ! -name models ! -name '.env' \
         ! -name .venv ! -name run.sh ! -name '.update-backup' \
@@ -386,12 +388,28 @@ function install_native_pkgs() {
         msg_ok "Node 22 ($(node --version))"
     fi
 
-    # uv (astral-sh 공식 인스톨러, Dockerfile과 같은 도구)
+    # uv (astral-sh 공식 인스톨러, Dockerfile과 같은 도구).
+    # curl | sh 는 파이프 끝 sh만 보고 확인하므로 curl 실패가 조용히 넘어간다 —
+    # 파일로 받아 크기를 확인한 뒤 실행하고, 설치 결과도 직접 검증한다.
     if ! command -v uv &>/dev/null && [[ ! -x /usr/local/bin/uv ]]; then
         msg_info "uv 설치 중"
-        curl -LsSf https://astral.sh/uv/install.sh \
-            | env UV_INSTALL_DIR=/usr/local/bin sh &>/dev/null || \
-            msg_error "uv 설치 실패 — astral.sh 접속을 확인하세요"
+        local uv_log="/tmp/uv-install.log"
+        if curl -fsSL --retry 3 --connect-timeout 10 https://astral.sh/uv/install.sh \
+                -o /tmp/uv-install.sh && [[ -s /tmp/uv-install.sh ]]; then
+            env UV_INSTALL_DIR=/usr/local/bin INSTALLER_NO_MODIFY_PATH=1 \
+                sh /tmp/uv-install.sh >"$uv_log" 2>&1 || true
+        fi
+        # 인스톨러가 기본 경로(~/.local/bin)에 넣었을 수도 있어 둘 다 PATH에 둔다
+        export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
+        hash -r 2>/dev/null || true
+        # 그래도 없으면 apt의 pip로 PyPI에서 직접 (uv sync도 PyPI를 쓰므로 조건 동일)
+        if ! command -v uv &>/dev/null; then
+            msg_info "uv 인스톨러 실패 — pip로 재시도"
+            apt-get install -y python3-pip &>/dev/null
+            python3 -m pip install --quiet uv 2>>"$uv_log" || true
+        fi
+        command -v uv &>/dev/null || \
+            msg_error "uv 설치 실패 — astral.sh와 PyPI 접속을 확인하세요 (로그: $uv_log)"
         msg_ok "uv"
     fi
 }
@@ -524,9 +542,10 @@ run_inside() {
         msg_ok "buckclips 코드 갱신 (tarball)"
     else
         local cloned=0 try
+        local stage="/tmp/buckclips-clone.$$"
         for try in 1 2 3; do
-            clear_app_dir
-            if GIT_TERMINAL_PROMPT=0 git clone --depth 1 "$APP_REPO" "$APP_DIR" \
+            rm -rf "$stage"
+            if GIT_TERMINAL_PROMPT=0 git clone --depth 1 "$APP_REPO" "$stage" \
                     >"$clone_log" 2>&1; then
                 cloned=1
                 break
@@ -534,6 +553,11 @@ run_inside() {
             sleep 3
         done
         if [[ $cloned -eq 1 ]]; then
+            # 임시 경로에서 클론했으므로 목표 폴더는 이때 한 번만 비우고 옮긴다
+            # (git이 partial 클론을 남겨도 "not empty" 오류가 재시도를 막지 못하던 문제 방지)
+            clear_app_dir
+            cp -a "$stage"/. "$APP_DIR"/
+            rm -rf "$stage"
             msg_ok "buckclips 클론"
         else
             msg_warn "git clone 실패 — tarball로 재시도: $(tail -n1 "$clone_log" 2>/dev/null)"
