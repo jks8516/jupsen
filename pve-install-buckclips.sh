@@ -18,7 +18,7 @@ set -o errtrace
 set -eo pipefail
 
 APP_NAME="buckclips"
-SCRIPT_VERSION="2027-01-03.1"
+SCRIPT_VERSION="2027-01-03.2"
 CT_DESCRIPTION="buckclips - 한글 AI 클립 공장 (유튜브·치지직)"
 
 # 설치 소스 (한글 UI + 치지직 지원 포크). --repo/--branch나 환경변수로 교체 가능.
@@ -40,28 +40,33 @@ HEADER_INFO="\e[1m buckclips Installer\e[0m
 "
 
 # Color codes
-GREEN="${GREEN:-}"
-YELLOW="${YELLOW:-}"
-RED="${RED:-}"
-RESET="${RESET:-}"
-CYAN="${CYAN:-}"
+readonly CLEAR_LINE='\r\033[K'
+GREEN="\e[32m"; YELLOW="\e[33m"; RED="\e[31m"; CYAN="\e[36m"; RESET="\e[0m"
 SPINNER_PID=""
 
 function header_info() {
     echo -e "${HEADER_INFO}"
 }
 
+function kill_spinner() {
+    if [[ -n "$SPINNER_PID" ]]; then
+        kill "$SPINNER_PID" &>/dev/null || true
+        wait "$SPINNER_PID" 2>/dev/null || true
+        SPINNER_PID=""
+    fi
+}
+
 function msg_error() {
     local message="$1"
-    [[ -n "$SPINNER_PID" ]] && kill "$SPINNER_PID" &>/dev/null && wait "$SPINNER_PID" 2>/dev/null || true
-    echo -e "  ${RED}[XX]${RESET} ${message}"
+    kill_spinner
+    echo -e "${CLEAR_LINE}  ${RED}[XX]${RESET} ${message}"
     exit 1
 }
 
 function msg_ok() {
     local message="$1"
-    [[ -n "$SPINNER_PID" ]] && kill "$SPINNER_PID" &>/dev/null && wait "$SPINNER_PID" 2>/dev/null || true
-    echo -e "  ${GREEN}[OK]${RESET} ${message}"
+    kill_spinner
+    echo -e "${CLEAR_LINE}  ${GREEN}[OK]${RESET} ${message}"
 }
 
 function msg_info() {
@@ -81,8 +86,8 @@ function msg_info() {
 # 메시지 경고등
 function msg_warn() {
     local message="$1"
-    [[ -n "$SPINNER_PID" ]] && kill "$SPINNER_PID" &>/dev/null && wait "$SPINNER_PID" 2>/dev/null || true
-    echo -e "\n  ${YELLOW}[!!]${RESET} ${message}"
+    kill_spinner
+    echo -e "${CLEAR_LINE}  ${YELLOW}[!!]${RESET} ${message}"
 }
 
 # 에러 트랩
@@ -439,7 +444,9 @@ function run_inside() {
     fi
 
     msg_info "Python 의존성 설치 중 (첫 설치는 몇 분 걸림)"
-    /usr/local/bin/uv sync &>/dev/null || msg_error "uv sync 실패 (PyPI 접속을 확인하세요)"
+    # --extra cpu: 리눅스에서 로컬 Whisper(faster-whisper/CTranslate2)는 이 extra에 있다.
+    # 이걸 빼면 전사 단계에서 "faster-whisper가 없다"며 막히므로 반드시 넣는다.
+    /usr/local/bin/uv sync --extra cpu &>/dev/null || msg_error "uv sync 실패 (PyPI 접속을 확인하세요)"
     msg_ok "Python 환경 준비"
 
     msg_info "환경 점검 중"
@@ -470,6 +477,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/buckclips
+# Whisper 모델을 CT 루트가 아니라 바인드 폴더(호스트)에 받아 CT를 날려도 다시 안 받는다
+Environment=HF_HOME=/opt/buckclips/.hf-cache
 ExecStart=/opt/buckclips/run-server.sh
 Restart=on-failure
 RestartSec=3
@@ -486,7 +495,8 @@ EOF
     # 헬스체크: 첫 기동마다 웹 UI를 그 자리에서 빌드하므로 넉넉히 기다린다
     msg_info "웹 화면 응답 대기 중 (첫 빌드는 몇 분)"
     local ok=0 code
-    for _ in $(seq 1 150); do
+    # serve가 첫 기동 때 UI를 pnpm install + next build로 직접 빌드한다 (max 10분 대기)
+    for _ in $(seq 1 300); do
         code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' "http://127.0.0.1:${APP_PORT}/" || true)
         if [[ "$code" =~ ^[0-9]{3}$ && "$code" != "000" ]]; then
             ok=1
@@ -512,7 +522,7 @@ EOF
     echo -e "${GREEN}══════════════════════════════════════════════════${RESET}"
     echo -e "  ${YELLOW}웹 화면:${RESET}  http://${ip}:${APP_PORT}"
     echo ""
-    echo -e "  ${CYAN}데이터:${RESET}    ${APP_DIR}/buckclips-data (프로젝트·클립·Whisper 모델)"
+    echo -e "  ${CYAN}데이터:${RESET}    ${APP_DIR}/buckclips-projects (프로젝트·클립, 기본값 기준)"
     echo -e "  ${CYAN}API 키:${RESET}    웹 UI ⚙️ 설정, 또는 ${APP_DIR}/.env 편집 후 재시작"
     echo -e "  ${YELLOW}⚠ 로그인이 없습니다. 집 안 네트워크에서만 쓰세요.${RESET}"
     echo ""
@@ -807,7 +817,7 @@ run_host() {
         if [[ "${BOUND:-0}" == "1" ]]; then
             echo -e "  ${CYAN}데이터(호스트):  /var/lib/vz/${APP_NAME}-${CTID}-data${RESET}"
         else
-            echo -e "  ${CYAN}데이터(CT 안):  ${APP_DIR}/buckclips-data${RESET}"
+            echo -e "  ${CYAN}데이터(CT 안):  ${APP_DIR}/buckclips-projects${RESET}"
         fi
         echo -e "  ${CYAN}API 키:        웹 UI ⚙️ 설정 (OpenRouter 등 1개면 충분)"
         echo -e "  ${YELLOW}⚠ 로그인 없음 — 집 안 네트워크에서만 사용하세요."
