@@ -184,7 +184,7 @@ systemctl restart chitube         # 재시작 (docker 모드는 docker compose r
 
 | 증상 | 원인 | 스크립트 대응 |
 | --- | --- | --- |
-| `400 invalid property 'nameserver'` / `nameserver: invalid format` 로 `pct create` 실패 | 일부 PVE 9 노드는 CT 생성 단계의 DNS 검증을 통과시키지 못한다. `--nameserver`를 보내도 거부하고, 생략하면 API가 호스트 `/etc/resolv.conf`를 자동 주입하는데(IP로 해석되지 않는 줄이 있으면) 그 값이 검증을 깨뜨린다. GUI 생성이 통과하는 것은 이 주입 경로가 다르기 때문 | 스크립트가 ① 옵션 없이 → ② 호스트에서 고른 유효 IPv4 명시 → ③ `1.1.1.1` 명의로 재시도한다. 세 번 다 실패하면 원인으로 보이는 호스트 `/etc/resolv.conf`를 그대로 출력한다 |
+| `400 ... nameserver: invalid format` 으로 `pct create` 실패 (2027-01-03 pve-03 실측) | `pct create`에 존재하지 않는 `--name` 옵션을 보낸 것이 원인. pct CLI는 정확히 일치하지 않는 옵션을 앞줄임으로 해석하므로 `--name <호스트이름>`이 `--nameserver`의 약칭으로 삼켜지고, IP가 아닌 값이라고 거부된다. DNS를 전혀 보내지 않아도, 유효한 `--nameserver`를 같이 보내도(중복 파라미터) 실패했다. `pct create 399 ... --nameserver 8.8.8.8` 손 시험이 통과하는 노드에서 스크립트만 실패하면 이 유형 | 생성 명령에서 `--name`을 제거해 PVE가 실제로 받는 옵션만 보낸다. 안전장치로 ① nameserver 옵션 없이 → ② 호스트 `/etc/resolv.conf`에서 고른 유효 IPv4 명시 → ③ `1.1.1.1` 명의로 재시도하고, 다 실패하면 호스트 `/etc/resolv.conf`를 출력한다 |
 
 ## 저장소 구조
 

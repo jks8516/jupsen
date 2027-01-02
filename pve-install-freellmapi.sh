@@ -28,12 +28,14 @@ case "$(locale charmap 2>/dev/null)" in
 esac
 
 
-# 일부 PVE 9 노드는 pct create의 DNS(nameserver) 검증을 통과시키지 않는다 (pve-03
-# 실측): 옵션을 보내도, 생략해서 호스트 /etc/resolv.conf가 자동 주입되어도
-# "nameserver: invalid format" 400이 난다. 호스트 resolv.conf에 IP로 해석되지
-# 않는 줄(정적 호스트·VPN 주입 항목 등)이 있으면 주입 값이 검증을 깨뜨린다.
-# 그래서 ① 옵션 없이 → ② 유효 IPv4를 명시해서 → ③ 공개 DNS로 한 번 더 시도하고,
-# 세 번 다 실패하면 호스트 resolv.conf를 출력해 원인을 보여준다.
+# pve-03에서 반복된 "400 nameserver: invalid format"의 실측 확정 원인:
+# pct create에 없는 --name 옵션을 보낸 것. pct CLI는 정확히 일치하지 않는
+# 옵션을 앞줄임(prefixed abbreviation)으로 해석해서 --name <호스트이름>이
+# --nameserver의 약칭으로 삼켜지고, DNS를 전혀 안 보내도 그 값이 IP가
+# 아니라고 거부된다. --nameserver를 같이 보내면 중복 파라미터로 또 거부.
+# 생성 명령은 PVE가 실제로 받는 옵션만 보낸다. 안전장치로 ① nameserver
+# 옵션 없이 → ② 호스트 resolv.conf의 유효 IPv4 명시 → ③ 공개 DNS 순으로
+# 재시도하고, 다 실패하면 호스트 resolv.conf를 출력한다.
 CT_DNS=$(awk '/^nameserver[[:space:]]/ {
         n = $2; sub(/%.*/, "", n)
         if (n ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && length(n) <= 15) { print n; exit }
@@ -63,12 +65,12 @@ function run_pct_create() {
             msg_warn "DNS(${dns})로도 거부되었습니다"
         fi
     done
-    echo -e "  ${YELLOW}호스트 /etc/resolv.conf (IP가 아닌 nameserver 줄이 있으면 이 노드가 거부합니다):${RESET}"
+    echo -e "  ${YELLOW}호스트 /etc/resolv.conf (3단계 재시도도 실패했다면 위 로그의 pct 오류 원문을 확인하세요):${RESET}"
     sed 's/^/    /' /etc/resolv.conf 2>/dev/null || true
     return "$rc"
 }
 
-readonly SCRIPT_VERSION="2027-01-03.3"
+readonly SCRIPT_VERSION="2027-01-03.4"
 
 readonly APP_REPO="https://github.com/tashfeenahmed/freellmapi.git"
 readonly APP_TARBALL="https://github.com/tashfeenahmed/freellmapi/archive/refs/heads/main.tar.gz"
@@ -822,7 +824,7 @@ run_host() {
         CT_NAME=$(ct_name_for freellmapi "$CTID")
         run_pct_create "$create_log" "$CTID" "local:vztmpl/${template}" \
             --unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM" --swap 512 \
-            --name "$CT_NAME" --hostname "$CT_NAME" \
+            --hostname "$CT_NAME" \
             --rootfs "${ROOTFS_STORE}:${DISK}" \
             --net0 name=eth0,bridge=vmbr0,ip=dhcp \
             --description "FreeLLMAPI - OpenAI 호환 무료 LLM API 프록시" --onboot 1 \
@@ -839,7 +841,7 @@ run_host() {
                 CT_NAME=$(ct_name_for freellmapi "$CTID")
                 run_pct_create "$create_log" "$CTID" "local:vztmpl/${template}" \
                     --unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM" --swap 512 \
-                    --name "$CT_NAME" --hostname "$CT_NAME" \
+                    --hostname "$CT_NAME" \
                     --rootfs "${ROOTFS_STORE}:${DISK}" \
                     --net0 name=eth0,bridge=vmbr0,ip=dhcp \
                     --description "FreeLLMAPI - OpenAI 호환 무료 LLM API 프록시" --onboot 1 \
@@ -864,7 +866,7 @@ run_host() {
     msg_info "리소스 설정 적용 중"
     CT_NAME=$(ct_name_for freellmapi "$CTID")
     pct set "$CTID" --cores "$CORES" --memory "$RAM" --onboot 1 \
-        --name "$CT_NAME" --hostname "$CT_NAME" \
+        --hostname "$CT_NAME" \
         --description "FreeLLMAPI - OpenAI 호환 무료 LLM API 프록시" 2>/dev/null || true
 
     # Docker 데이터용 바인드 마운트: /var/lib/docker를 로컬 디스크 디렉터리로 덮는다.
