@@ -21,50 +21,15 @@
 
 set -e
 
-# PVE 9는 create의 nameserver를 IP로만 검증하고, 파라미터를 생략하면 호스트
-# /etc/resolv.conf를 자동 주입해 검증한다 — 호스트 resolv.conf에 IP가 아닌
-# 항목이 있으면 400 nameserver invalid format (pve-03 실측). 유효 IPv4만 골라
-# 명시하고, 노드가 그래도 거부하면 옵션 없이 만들고 pct set으로 반영한다.
-CT_NS=$(awk '/^nameserver/ && $2 ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/ {
-        split($2, o, ".")
-        if (o[1] < 256 && o[2] < 256 && o[3] < 256 && o[4] < 256) { print $2; exit }
-    }' /etc/resolv.conf 2>/dev/null) || true
-if [[ -z "${CT_NS}" ]]; then
-    CT_NS=$(ip -4 route show default 2>/dev/null | awk '/^default/ {print $3; exit}') || true
-fi
-readonly CT_NS="${CT_NS:-1.1.1.1}"
+# PVE 콘솔은 LANG=C 환경으로 나오는 일이 많다 — 그러면 whiptail이 한글을
+# <85><8C> 식으로 깨서 출력하므로 UTF-8 로케일을 강제한다 (C.UTF-8 는 Debian에 항상 있음)
+case "$(locale charmap 2>/dev/null)" in
+    UTF-8) ;;
+    *) export LANG=C.UTF-8 LC_ALL=C.UTF-8 ;;
+esac
 
-# pct create가 nameserver로 400이면 옵션을 빼고 다시 만들고 생성 후 pct set으로
-# DNS를 반영한다 (create 단 검증만 깨진 노드 대응, community-scripts 방식).
-function run_pct_create() {
-    local log="$1"; shift
-    local rc=0
-    pct create "$@" >"$log" 2>&1 || rc=$?
-    [[ $rc -eq 0 ]] && return 0
-    grep -qi 'nameserver' "$log" || return "$rc"
-    msg_warn "이 PVE 노드가 create의 --nameserver를 거부했습니다. 옵션 없이 만들고 pct set으로 적용합니다"
-    local -a args=()
-    local -i skip=0
-    local a
-    for a in "$@"; do
-        if (( skip )); then skip=0; continue; fi
-        if [[ "$a" == "--nameserver" ]]; then skip=1; continue; fi
-        args+=("$a")
-    done
-    local -i i=0
-    local vmid=""
-    while (( i < ${#args[@]} )); do
-        if [[ "${args[i]}" =~ ^[0-9]+$ ]]; then vmid="${args[i]}"; break; fi
-        (( i++ ))
-    done
-    pct create "${args[@]}" >"$log" 2>&1 || rc=$?
-    if [[ $rc -eq 0 && -n "$vmid" ]]; then
-        pct set "$vmid" --nameserver "$CT_NS" 2>/dev/null \
-            || echo -e "  ${YELLOW}DNS($CT_NS) 적용 실패 — 컨테이너 내부 DNS를 확인하세요${RESET}"
-    fi
-    return "$rc"
-}
-readonly SCRIPT_VERSION="2027-01-03.1"
+
+readonly SCRIPT_VERSION="2027-01-03.2"
 readonly APP_DIR="/opt/chitube"
 readonly APP_REPO="https://github.com/aodrha03/chitube.git"
 readonly APP_TARBALL="https://github.com/aodrha03/chitube/archive/refs/heads/main.tar.gz"
@@ -763,13 +728,13 @@ run_host() {
 
         rc=0
         umask 022
-        run_pct_create "$create_log" "$CTID" "local:vztmpl/${template}" \
+        pct create "$CTID" "local:vztmpl/${template}" \
             --unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM" --swap 512 \
             --hostname "chitube-${CTID}" \
             --rootfs "${ROOTFS_STORE}:${DISK}" \
-            --net0 name=eth0,bridge=${BRIDGE:-vmbr0},ip=dhcp --nameserver "$CT_NS" \
+            --net0 name=eth0,bridge=${BRIDGE:-vmbr0},ip=dhcp \
             --description "ChiTube - 유튜브·치지직 자동 다운로더" --onboot 1 \
-            || rc=$?
+            >"$create_log" 2>&1 || rc=$?
         umask "$prev"
         if [[ $rc -ne 0 ]]; then
             if grep -qiE 'already exists|already in use' "$create_log"; then
@@ -778,13 +743,13 @@ run_host() {
                 msg_warn "CT $old_ctid 를 다른 프로세스가 선점했습니다. CT $CTID 으로 재시도"
                 umask 022
                 rc=0
-                run_pct_create "$create_log" "$CTID" "local:vztmpl/${template}" \
+                pct create "$CTID" "local:vztmpl/${template}" \
                     --unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM" --swap 512 \
                     --hostname "chitube-${CTID}" \
                     --rootfs "${ROOTFS_STORE}:${DISK}" \
-                    --net0 name=eth0,bridge=${BRIDGE:-vmbr0},ip=dhcp --nameserver "$CT_NS" \
+                    --net0 name=eth0,bridge=${BRIDGE:-vmbr0},ip=dhcp \
                     --description "ChiTube - 유튜브·치지직 자동 다운로더" --onboot 1 \
-                    || rc=$?
+                    >"$create_log" 2>&1 || rc=$?
                 umask "$prev"
                 [[ $rc -ne 0 ]] && {
                     cat "$create_log"
