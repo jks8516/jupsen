@@ -109,22 +109,29 @@ Debian 12 기반 컨테이너(시스템d + apt)면 됩니다. 호스트 자동 �
 
 [ChiTube](https://github.com/aodrha03/chitube)(유튜브·치지직 자동 다운로더/자동 녹화기)를
 FreeLLMAPI와 같은 규약으로 설치합니다. PVE 호스트에서 실행하면 **LXC 컨테이너를 만들고
-컨테이너 안에서 스스로 다시 실행**되어, 컨테이너 안에서 Docker CE + Compose v2를 설치하고
-`/opt/chitube`를 git 클론한 뒤 `docker compose up -d --build`로 빌드·실행까지 끝냅니다.
+컨테이너 안에서 스스로 다시 실행**되어 설치 전체를 끝냅니다.
+
+**기본은 네이티브 설치**입니다: 컨테이너 안에 Docker 없이 systemd 서비스로 직접 실행합니다
+(pip로 fastapi·uvicorn·yt-dlp + apt로 ffmpeg·chromium·xvfb·novnc, 공식 Dockerfile과 동일한 구성).
+Docker Compose로 공식 방식대로 돌리고 싶으면 명령 끝에 `--docker`를 붙이면 됩니다.
 
 ### 설치 (PVE 호스트 셸)
 
 ```bash
+# 네이티브 (기본)
 bash -c "$(curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-chitube.sh)"
+
+# Docker Compose 모드 (공식 방식: 이미지 빌드 후 컨테이너 실행)
+curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-chitube.sh | bash -s -- --docker
 ```
 
-기본 사양은 디스크 32GB / CPU 2코어 / RAM 2048MB / 포트 8945이며, 저장소 자동 인식 등
-LXC 생성 방식은 FreeLLMAPI 가이드와 동일합니다. 첫 이미지 빌드에 몇 분 걸립니다.
+기본 사양은 디스크 24GB / CPU 2코어 / RAM 2048MB / 포트 8945이며, 저장소 자동 인식 등
+LXC 생성 방식은 FreeLLMAPI 가이드와 동일합니다.
 
 설치가 끝나면 다음이 출력됩니다.
 
 ```
-ChiTube 설치 완료
+ChiTube 설치 완료 (native 모드)
   웹 화면:  http://컨테이너IP:8945
   영상(호스트): /var/lib/vz/chitube-컨테이너ID-downloads
 ```
@@ -139,11 +146,12 @@ ChiTube 설치 완료
 | 환경변수 | 기본값 | 설명 |
 | --- | --- | --- |
 | `CTID` | 자동 | 컨테이너 ID (지정 시 해당 컨테이너 재사용/업데이트) |
+| `MODE` | `native` | `native` = systemd 직실행, `docker` = 공식 Docker Compose (`--native`/`--docker` 플래그와 동일) |
 | `STORAGE` | 자동 | rootfs 저장소 |
 | `BRIDGE` | `vmbr0` | 컨테이너 브리지 |
 | `CHITUBE_PORT` | `8945` | 웹 포트 (첫 설치 시 컨테이너 `.env`에 기록, 이후엔 `.env`가 우선) |
 | `CHITUBE_PASSWORD` | 없음 | 웹 화면 비밀번호 (첫 설치 시 `.env`에 기록. 외부 공개 시 필수) |
-| `CT_CORES` / `CT_MEMORY` / `CT_DISK` | `2` / `2048` / `32` | 사양 |
+| `CT_CORES` / `CT_MEMORY` / `CT_DISK` | `2` / `2048` / `24` | 사양 |
 | `ASK` | `0` | `1` = 대화형 (whiptail) |
 | `SCRIPT_URL` | GitHub raw | 재주입 시 스크립트를 다시 받아올 URL |
 
@@ -162,11 +170,20 @@ CTID=201 CT_DISK=64 CHITUBE_PASSWORD=비밀번호 \
 curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-chitube.sh | bash -s -- --inside
 ```
 
+### 운영
+
+```bash
+pct enter CTID
+journalctl -u chitube -f          # 로그 (docker 모드는 docker logs -f chitube)
+systemctl restart chitube         # 재시작 (docker 모드는 docker compose restart)
+```
+
 ### 업데이트
 
 같은 인스톨러 명령을 다시 실행하면 됩니다. 기존 컨테이너를 재사용하고 `git pull` +
-이미지 재빌드로 앱이 갱신되며, `config/`·`downloads/`·`.env`는 그대로 남습니다.
-치튜브 웹 화면의 **설정 → 재시작해서 업데이트**(yt-dlp 갱신)도 정상 동작합니다.
+의존성 갱신으로 앱이 갱신되며, `config/`·`downloads/`·`.env`는 그대로 남습니다.
+치튜브 웹 화면의 **설정 → 재시작해서 업데이트**(yt-dlp 갱신)도 정상 동작합니다
+(systemd `Restart=always`가 재실행을 담당, 매 시작마다 yt-dlp가 자동 갱신됩니다).
 
 > 참고: 치튜브 웹 화면은 기본 비밀번호가 없습니다. 집 안 네트워크에서만 쓰거나
 > `CHITUBE_PASSWORD`를 지정하세요.

@@ -5,7 +5,8 @@
 # Source: https://github.com/jks8516/pve-scripts
 # Style: community-scripts.org (https://community-scripts.org) 설치 스크립트 규약
 #
-# ChiTube(치튜브) — 유튜브·치지직 자동 다운로더/녹화기를 LXC + Docker Compose로 설치
+# ChiTube(치튜브) — 유튜브·치지직 자동 다운로더/녹화기를 LXC에 설치 (기본: 네이티브
+#   systemd 직실행, --docker로 공식 Docker Compose 모드)
 #   앱: https://github.com/aodrha03/chitube
 #
 # Usage:
@@ -20,7 +21,7 @@
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.3"
+readonly SCRIPT_VERSION="2027-01-02.4"
 readonly APP_DIR="/opt/chitube"
 readonly APP_REPO="https://github.com/aodrha03/chitube.git"
 readonly APP_TARBALL="https://github.com/aodrha03/chitube/archive/refs/heads/main.tar.gz"
@@ -119,11 +120,12 @@ EOF
 INSIDE=0
 CTID=""
 ARG_CTID=""
-DISK="32"          # Docker 이미지 + 빌드 캐시 + 받은 영상(config/downloads) 고려
+DISK="24"          # 네이티브 설치: Python 의존성 + apt 패키지 + 받은 영상(config/downloads) 고려
 CORES="2"
 RAM="2048"
 CHITUBE_PORT="8945"
 CHITUBE_PASSWORD="${CHITUBE_PASSWORD:-}"
+MODE="${MODE:-native}"   # native = systemd 직실행(기본), docker = 공식 Docker Compose
 ASK=1
 
 while [[ $# -gt 0 ]]; do
@@ -131,6 +133,8 @@ while [[ $# -gt 0 ]]; do
         --inside) INSIDE=1; ASK=0 ;;
         --port) CHITUBE_PORT="$2"; shift ;;
         --yes) ASK=0 ;;
+        --docker) MODE="docker" ;;
+        --native) MODE="native" ;;
         --port=*) CHITUBE_PORT="${1#*=}" ;;
         --disk=*) DISK="${1#*=}" ;;
         --cores=*) CORES="${1#*=}" ;;
@@ -147,6 +151,10 @@ DISK="${var_disk:-${CT_DISK:-$DISK}}"
 CORES="${var_cpu:-${CT_CORES:-$CORES}}"
 RAM="${var_ram:-${CT_MEMORY:-$RAM}}"
 CHITUBE_PORT="${var_port:-${CHITUBE_PORT:-$CHITUBE_PORT}}"
+case "${MODE,,}" in
+    docker | compose) MODE="docker" ;;
+    *) MODE="native" ;;
+esac
 
 if [[ -n "$CTID" && ! "$CTID" =~ ^[0-9]+$ ]]; then
     msg_error "CTID는 숫자여야 합니다: '$CTID'"
@@ -258,34 +266,19 @@ function pick_rootfs() {
 # 내부 실행: 컨테이너 안에서 ChiTube 설치
 # ==========================================
 
-# 클론/추출 전에 앱 코드가 있던 자리만 비운다 (downloads는 mp로 빠져나와 있어 안전.
-# 빠져나가지 않은 경우를 대비해 downloads/config는 그 자리에 둔 채 나머지만 지운다)
+# 클론/추출 전에 앱 코드가 있던 자리만 비운다. 사용자 자료(downloads/config/.env)와
+# 네이티브 설치물(venv, 실행 래퍼, systemd 유닛)은 그 자리에 둔 채 나머지만 지운다
 function clear_app_dir() {
     [[ -d "$APP_DIR" ]] || { mkdir -p "$APP_DIR"; return 0; }
     find "$APP_DIR" -mindepth 1 -maxdepth 1 \
         ! -name downloads ! -name config ! -name '.env' \
+        ! -name venv ! -name run.sh ! -name '.update-backup' \
+        ! -name '.tarball-install' \
         -exec rm -rf {} + 2>/dev/null || true
 }
 
-run_inside() {
-    if ! command -v apt-get &>/dev/null; then
-        msg_error "Debian 계열(LXC) 컨테이너 안에서만 설치할 수 있습니다"
-    fi
-    if ! ping -c1 -W3 deb.debian.org &>/dev/null; then
-        msg_error "인터넷 연결이 없습니다 (deb.debian.org ping 실패)"
-    fi
-
-    msg_info "패키지 목록 갱신 중"
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update &>/dev/null
-    apt-get dist-upgrade -y -o Dpkg::Options::="--force-confold" &>/dev/null
-    msg_ok "시스템 갱신"
-
-    msg_info "필수 패키지 설치 중"
-    apt-get install -y ca-certificates curl git gnupg cron openssl iputils-ping &>/dev/null
-    msg_ok "필수 패키지"
-
-    # setup_docker 상당: Docker CE 저장소 + compose 플러그인
+# setup_docker 상당: Docker CE 저장소 + compose 플러그인 (--docker 모드용)
+function install_docker_ce() {
     msg_info "Docker CE 설치 중"
     install -m 0755 -d /etc/apt/keyrings
     curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
@@ -323,6 +316,113 @@ https://download.docker.com/linux/debian bookworm stable" \
     # Docker-in-LXC용 cgroup v2 확인
     if ! grep -q '^0::/' /proc/self/cgroup 2>/dev/null; then
         msg_error "컨테이너에 cgroup v2가 없습니다. CT 옵션에 nesting=1 (unprivileged) 인지 확인하세요"
+    fi
+}
+
+# 네이티브 모드 의존성: Dockerfile이 담고 있던 것을 그대로 (ffmpeg/aria2/나눔글꼴 +
+# "브라우저로 로그인"용 chromium·xvfb·x11vnc·novnc + yt-dlp 의 JS 런타임 deno)
+function install_native_pkgs() {
+    msg_info "네이티브 의존성 설치 중 (ffmpeg · chromium · novnc 등)"
+    apt-get install -y ffmpeg aria2 fonts-nanum unzip &>/dev/null
+    # 웹 화면의 "브라우저로 로그인" 기능용 (없어도 앱 자체는 동작)
+    apt-get install -y chromium xvfb x11vnc novnc websockify &>/dev/null || \
+        msg_warn "chromium/xvfb 설치가 일부 실패했습니다 — '브라우저로 로그인'만 제한될 수 있습니다"
+    msg_ok "네이티브 의존성"
+
+    # yt-dlp 의 유튜브 JS 챌린지 대응용 deno (Dockerfile 의 denoland/deno:bin 과 동일 역할)
+    if ! command -v deno &>/dev/null; then
+        msg_info "deno 설치 중"
+        curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh &>/dev/null || \
+            msg_warn "deno 설치 실패 — 유튜브가 JS 챌린지를 요구하면 받기가 실패할 수 있습니다"
+        msg_ok "deno"
+    fi
+}
+
+# 네이티브 실행 환경: venv + Python 의존성 + systemd 유닛 + 실행 래퍼
+function install_native_app() {
+    msg_info "Python 가상환경 + 의존성 설치 중"
+    apt-get install -y python3 python3-venv python3-pip &>/dev/null
+    [[ -x "$APP_DIR/venv/bin/python" ]] || python3 -m venv "$APP_DIR/venv"
+    "$APP_DIR/venv/bin/pip" install -q --no-cache-dir --disable-pip-version-check \
+        fastapi "uvicorn[standard]" "yt-dlp[default]" &>/dev/null \
+        || msg_error "pip 설치 실패 (PyPI 접속을 확인하세요)"
+    msg_ok "Python 의존성 (fastapi · uvicorn · yt-dlp)"
+
+    # 실행 래퍼: .env 를 읽어 uvicorn 을 띄운다. Dockerfile 의 entrypoint 상당으로,
+    # 시작마다 yt-dlp 를 최신화한다 (유튜브가 자주 바뀜 — 공식 컨테이너와 같은 동작.
+    # 단, 공식 entrypoint 의 버전 자동 롤백까지는 하지 않고 실패해도 그냥 계속함)
+    cat >"$APP_DIR/run.sh" <<EOF
+#!/bin/bash
+cd "$APP_DIR"
+set -a; . ./.env 2>/dev/null; set +a
+export CONFIG_DIR="$APP_DIR/config" HOST_ROOT=/ \\
+    XDG_CACHE_HOME="$APP_DIR/config/cache" DENO_DIR="$APP_DIR/config/cache/deno"
+# DOWNLOAD_DIR 는 절대경로만 인정 (기본은 앱 폴더 안 downloads)
+case "\${DOWNLOAD_DIR:-}" in
+    /*) ;;
+    *) export DOWNLOAD_DIR="$APP_DIR/downloads" ;;
+esac
+mkdir -p "\$CONFIG_DIR" "\$DOWNLOAD_DIR"
+# yt-dlp 최신화 (없어도 되는 단계 — 네트워크 문제면 지금 버전으로 계속)
+"$APP_DIR/venv/bin/pip" install -q --no-cache-dir --disable-pip-version-check -U 'yt-dlp[default]' || true
+cd app
+exec "$APP_DIR/venv/bin/uvicorn" main:app --host 0.0.0.0 --port "\${PORT:-8945}" --no-access-log
+EOF
+    chmod 755 "$APP_DIR/run.sh"
+
+    # systemd 유닛: docker 의 restart 정책 + guard.py 상당 (Restart=always)
+    cat >/etc/systemd/system/chitube.service <<'EOF'
+[Unit]
+Description=ChiTube - YouTube/CHZZK auto downloader
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/chitube/app
+ExecStart=/opt/chitube/run.sh
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    mkdir -p "$APP_DIR/config" "$APP_DIR/downloads"
+
+    # 이전 설치(Docker 모드)가 남아 있으면 포트를 물려주고 내린다
+    if docker ps -q -f name=chitube 2>/dev/null | grep -q .; then
+        msg_info "이전 Docker 설치 종료 중"
+        docker compose -f "$APP_DIR/docker-compose.yml" --project-directory "$APP_DIR" down &>/dev/null || true
+    fi
+
+    msg_info "ChiTube 서비스 시작 중"
+    systemctl enable --now chitube &>/dev/null || \
+        systemctl restart chitube &>/dev/null || true
+    msg_ok "ChiTube 서비스 시작 (systemd)"
+}
+
+run_inside() {
+    if ! command -v apt-get &>/dev/null; then
+        msg_error "Debian 계열(LXC) 컨테이너 안에서만 설치할 수 있습니다"
+    fi
+    if ! ping -c1 -W3 deb.debian.org &>/dev/null; then
+        msg_error "인터넷 연결이 없습니다 (deb.debian.org ping 실패)"
+    fi
+
+    msg_info "패키지 목록 갱신 중"
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update &>/dev/null
+    apt-get dist-upgrade -y -o Dpkg::Options::="--force-confold" &>/dev/null
+    msg_ok "시스템 갱신"
+
+    msg_info "필수 패키지 설치 중"
+    apt-get install -y ca-certificates curl git gnupg cron openssl iputils-ping unzip &>/dev/null
+    msg_ok "필수 패키지"
+
+    if [[ "$MODE" == "docker" ]]; then
+        install_docker_ce
+    else
+        install_native_pkgs
     fi
 
     # ChiTube 코드 배치: 없으면 클론, 이미 있으면 갱신 (재실행 = 업데이트).
@@ -371,6 +471,7 @@ https://download.docker.com/linux/debian bookworm stable" \
         {
             echo "PORT=$CHITUBE_PORT"
             echo "TZ=Asia/Seoul"
+            [[ "$MODE" == "native" ]] && echo "DOWNLOAD_DIR=$APP_DIR/downloads"
             [[ -n "$CHITUBE_PASSWORD" ]] && echo "CHITUBE_PASSWORD=$CHITUBE_PASSWORD"
         } >"$APP_DIR/.env"
         msg_ok ".env 생성 (PORT=$CHITUBE_PORT)"
@@ -378,14 +479,24 @@ https://download.docker.com/linux/debian bookworm stable" \
         msg_warn ".env가 이미 있습니다 — PORT는 기존 값을 유지합니다 ($(grep -s '^PORT=' "$APP_DIR/.env" || echo '기본 8945'))"
     fi
 
-    msg_info "ChiTube 이미지 빌드/시작 중 (첫 빌드는 몇 분 걸림)"
-    docker compose -f "$APP_DIR/docker-compose.yml" --project-directory "$APP_DIR" \
-        up -d --build &>/dev/null || {
+    # 모드별 실행
+    if [[ "$MODE" == "docker" ]]; then
+        # 네이티브 설치물이 남아 있었으면 포트를 물려주고 내린다
+        if systemctl is-active -q chitube 2>/dev/null; then
+            msg_info "이전 네이티브 설치(chitube.service) 정지 중"
+            systemctl disable --now chitube &>/dev/null || true
+        fi
+        msg_info "ChiTube 이미지 빌드/시작 중 (첫 빌드는 몇 분 걸림)"
         docker compose -f "$APP_DIR/docker-compose.yml" --project-directory "$APP_DIR" \
-            logs --tail 30 2>&1 | tail -n 30
-        msg_error "ChiTube 빌드/시작 실패 (위 로그 참고)"
-    }
-    msg_ok "ChiTube 컨테이너 시작"
+            up -d --build &>/dev/null || {
+            docker compose -f "$APP_DIR/docker-compose.yml" --project-directory "$APP_DIR" \
+                logs --tail 30 2>&1 | tail -n 30
+            msg_error "ChiTube 빌드/시작 실패 (위 로그 참고)"
+        }
+        msg_ok "ChiTube 컨테이너 시작"
+    else
+        install_native_app
+    fi
 
     # 헬스체크: 웹 화면이 응답하면 성공 (비밀번호 설정 시에도 응답 코드만 확인)
     msg_info "웹 화면 응답 대기 중"
@@ -401,9 +512,15 @@ https://download.docker.com/linux/debian bookworm stable" \
     if [[ $ok -eq 1 ]]; then
         msg_ok "웹 화면 응답 확인 (HTTP $code)"
     else
-        echo -e "${CYAN}--- docker compose ps / 로그 마지막 30행 ---${RESET}"
-        docker compose -f "$APP_DIR/docker-compose.yml" --project-directory "$APP_DIR" ps 2>&1 | head -n 5
-        docker logs --tail 30 chitube 2>&1 | tail -n 30
+        if [[ "$MODE" == "docker" ]]; then
+            echo -e "${CYAN}--- docker compose ps / 로그 마지막 30행 ---${RESET}"
+            docker compose -f "$APP_DIR/docker-compose.yml" --project-directory "$APP_DIR" ps 2>&1 | head -n 5
+            docker logs --tail 30 chitube 2>&1 | tail -n 30
+        else
+            echo -e "${CYAN}--- chitube.service 상태 / journal 마지막 30행 ---${RESET}"
+            systemctl status chitube --no-pager 2>&1 | head -n 12
+            journalctl -u chitube --no-pager -n 30
+        fi
         msg_error "ChiTube가 응답하지 않습니다 (위 로그 참고)"
     fi
 
@@ -412,7 +529,7 @@ https://download.docker.com/linux/debian bookworm stable" \
     ip=$(hostname -I | awk '{print $1}')
     echo ""
     echo -e "${GREEN}══════════════════════════════════════════════════${RESET}"
-    echo -e "${GREEN}  ✔ ChiTube 설치 완료${RESET}"
+    echo -e "${GREEN}  ✔ ChiTube 설치 완료 (${MODE} 모드)${RESET}"
     echo -e "${GREEN}══════════════════════════════════════════════════${RESET}"
     echo -e "  ${YELLOW}웹 화면:${RESET}  http://${ip}:${CHITUBE_PORT}"
     echo ""
@@ -423,8 +540,14 @@ https://download.docker.com/linux/debian bookworm stable" \
         echo -e "  ${YELLOW}  외부 공개 시: ${APP_DIR}/.env 에 CHITUBE_PASSWORD 설정 후 재시작${RESET}"
     fi
     echo ""
-    echo -e "  ${CYAN}로그:    docker logs -f chitube (또는 docker compose logs -f)${RESET}"
-    echo -e "  ${CYAN}업데이트: sh update.sh  또는  git pull && docker compose up -d --build${RESET}"
+    if [[ "$MODE" == "docker" ]]; then
+        echo -e "  ${CYAN}로그:    docker logs -f chitube (또는 docker compose logs -f)${RESET}"
+        echo -e "  ${CYAN}업데이트: sh update.sh  또는  git pull && docker compose up -d --build${RESET}"
+    else
+        echo -e "  ${CYAN}로그:    journalctl -u chitube -f${RESET}"
+        echo -e "  ${CYAN}재시작:  systemctl restart chitube${RESET}"
+        echo -e "  ${CYAN}업데이트: 인스톨러 재실행 (git pull + pip 갱신)${RESET}"
+    fi
     echo ""
 }
 
@@ -558,7 +681,7 @@ run_host() {
     fi
 
     echo ""
-    echo "  CTID: $CTID | 디스크: ${DISK}GB | CPU: $CORES | RAM: ${RAM}MB | 포트: $CHITUBE_PORT (v$SCRIPT_VERSION)"
+    echo "  CTID: $CTID | 디스크: ${DISK}GB | CPU: $CORES | RAM: ${RAM}MB | 포트: $CHITUBE_PORT | 방식: $MODE (v$SCRIPT_VERSION)"
     echo ""
 
     # --- LXC 생성 (없을 때만) ---
@@ -643,7 +766,8 @@ run_host() {
 
     # Docker 데이터와 받은 영상을 호스트 디렉터리에 둔다 (CT 파괴/재설치로부터 보호).
     # 비특권 CT uid 매핑 대응으로 acl=1 + 호스트 측 chown (freellmapi 스크립트와 동일 방식).
-    ensure_bind_mp /var/lib/docker "/var/lib/vz/chitube-${CTID}-docker"
+    # 네이티브 모드는 Docker 자체가 없으므로 docker 볼륨은 걸지 않는다.
+    [[ "$MODE" == "docker" ]] && ensure_bind_mp /var/lib/docker "/var/lib/vz/chitube-${CTID}-docker"
     ensure_bind_mp "$APP_DIR/downloads" "/var/lib/vz/chitube-${CTID}-downloads"
     msg_ok "리소스 설정"
 
@@ -693,6 +817,7 @@ run_host() {
         [[ -f "$self" ]] || msg_error "스크립트 재다운로드 실패 (pct exec 주입용)"
     fi
     local inject=(--inside --port "$CHITUBE_PORT")
+    [[ "$MODE" == "docker" ]] && inject+=(--docker)
     local rc=0
     pct exec "$CTID" -- bash -s -- "${inject[@]}" <"$self" || rc=$?
     if [[ $rc -eq 0 ]]; then
