@@ -8,6 +8,7 @@
 | --- | --- |
 | [pve-install-freellmapi.sh](pve-install-freellmapi.sh) | [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi)(무료 LLM 통합 게이트웨이)를 LXC 네이티브(systemd)로 설치, `--docker`로 컨테이너 모드 (포트 8080) |
 | [pve-install-chitube.sh](pve-install-chitube.sh) | [ChiTube](https://github.com/aodrha03/chitube)(유튜브·치지직 자동 다운로더/녹화기)를 LXC 네이티브(systemd)로 설치, `--docker`로 Docker Compose 모드 (포트 8945) |
+| [pve-install-buckclips.sh](pve-install-buckclips.sh) | [buckclips](https://github.com/jks8516/buckclips)(오픈소스 AI 클립 생성기, OpusClip 대안)를 LXC 네이티브(systemd)로 설치, `--docker`로 Docker Compose 모드 (포트 8765) |
 
 ## FreeLLMAPI 설치 가이드
 
@@ -180,6 +181,93 @@ systemctl restart chitube         # 재시작 (docker 모드는 docker compose r
 > 참고: 치튜브 웹 화면은 기본 비밀번호가 없습니다. 집 안 네트워크에서만 쓰거나
 > `CHITUBE_PASSWORD`를 지정하세요.
 
+## buckclips 설치 가이드
+
+[buckclips](https://github.com/jks8516/buckclips)(오픈소스 AI 클립 생성기 — 스트림·팟캐스트·긴
+영상을 숏츠 클립으로 뽑는 OpusClip 대안)를 FreeLLMAPI와 같은 규약으로 설치합니다. PVE 호스트에서
+실행하면 **LXC 컨테이너를 만들고 컨테이너 안에서 스스로 다시 실행**되어 설치 전체를 끝냅니다.
+
+**기본은 네이티브 설치**입니다: 컨테이너 안에 Docker 없이 systemd 서비스(`buckclips.service`)로
+직접 실행합니다(uv로 Python 워크스페이스 + apt로 ffmpeg + Node 22로 웹 화면 빌드, 공식
+Dockerfile과 동일한 구성). Docker Compose로 공식 방식대로 돌리고 싶으면 명령 끝에 `--docker`를
+붙이면 됩니다.
+
+### 설치 (PVE 호스트 셸)
+
+```bash
+# 네이티브 (기본)
+bash -c "$(curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-buckclips.sh)"
+
+# Docker Compose 모드 (공식 방식: 이미지 빌드 후 컨테이너 실행, 포트 8765 고정)
+curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-buckclips.sh | bash -s -- --docker
+```
+
+기본 사양은 디스크 24GB / CPU 4코어 / RAM 4096MB / 포트 8765이며(CPU 전사를 쓰는 앱이라
+코어·RAM을 넉넉히 잡았습니다), 저장소 자동 인식 등 LXC 생성 방식은 FreeLLMAPI 가이드와
+동일합니다.
+
+설치가 끝나면 다음이 출력됩니다.
+
+```
+buckclips 설치 완료 (native 모드)
+  웹 화면:  http://컨테이너IP:8765
+  프로젝트(호스트): /var/lib/vz/buckclips-컨테이너ID-projects
+```
+
+브라우저로 `http://컨테이너IP:8765`를 열면 됩니다. 앱에 로그인 기능은 없어서 집 안 네트워크에서
+IP로만 접근됩니다(WebAuth: 서버가 자기 IP로 온 요청만 받아줌). 프로젝트(원본 영상·클립)는
+컨테이너 안 `/opt/buckclips/projects`에 저장되고, 이 폴더는 호스트
+`/var/lib/vz/buckclips-CTID-projects`에 바인드 마운트되어 **LXC를 파괴·재설치해도
+영상이 남습니다.**
+
+### AI 키 (클립 생성에 필요)
+
+설치 직후 웹 화면은 열리지만, 클립 추출에는 LLM 키가 하나 필요합니다. 컨테이너 안
+`/opt/buckclips/.env`에 키를 넣고 재시작하세요:
+
+```bash
+pct exec CTID -- nano /opt/buckclips/.env     # ANTHROPIC_API_KEY=... (또는 OPENAI/GEMINI/GROQ)
+pct exec CTID -- systemctl restart buckclips
+```
+
+전사(Whisper)는 기본이 컨테이너 CPU 로컬 실행이라 키가 없어도 되고, `GROQ_API_KEY`를
+넣으면 서버 전사로 빨라집니다. 로컬 Ollama(`OLLAMA_API_BASE`)도 지원합니다.
+
+### 옵션
+
+| 환경변수 | 기본값 | 설명 |
+| --- | --- | --- |
+| `CTID` | 자동 | 컨테이너 ID (지정 시 해당 컨테이너 재사용/업데이트) |
+| `MODE` | `native` | `native` = systemd 직실행, `docker` = 공식 Docker Compose (`--native`/`--docker` 플래그와 동일) |
+| `STORAGE` | 자동 | rootfs 저장소 |
+| `BRIDGE` | `vmbr0` | 컨테이너 브리지 |
+| `BUCKCLIPS_PORT` | `8765` | 웹 포트 (첫 설치 시 컨테이너 `.env`에 기록, 이후엔 `.env`가 우선. docker 모드는 compose 규약으로 8765 고정) |
+| `CT_CORES` / `CT_MEMORY` / `CT_DISK` | `4` / `4096` / `24` | 사양 |
+| `ASK` | `1` | `0` = 질문 생략·기본값 진행 (`--yes`) |
+| `SCRIPT_URL` | GitHub raw | 재주입 시 스크립트를 다시 받아올 URL |
+
+### 이미 있는 LXC 안에서 설치만
+
+```bash
+curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-buckclips.sh | bash -s -- --inside
+```
+
+Debian 12 컨테이너 안에서 직접 실행되면 LXC 생성 단계만 건너뛰고 그대로 설치됩니다.
+
+### 운영
+
+```bash
+pct enter CTID
+journalctl -u buckclips -f        # 로그 (docker 모드는 docker compose logs -f, in /opt/buckclips)
+systemctl restart buckclips       # 재시작 (AI 키를 바꾼 뒤에도 이 명령)
+```
+
+### 업데이트
+
+같은 인스톨러 명령을 다시 실행하면 됩니다. 기존 컨테이너를 재사용하고 `git pull` +
+`uv sync` + 웹 화면 재빌드로 앱이 갱신되며, `projects/`·`cache/`·`models/`(Whisper
+모델)·`.env`는 그대로 남습니다.
+
 ## 잘 발생하는 실패와 대응
 
 | 증상 | 원인 | 스크립트 대응 |
@@ -194,6 +282,7 @@ GitHub Pages는 main 브랜치 루트를 그대로 서빙합니다 (빌드 불�
 index.html                   # 소개 + 명령어 복사 페이지
 pve-install-freellmapi.sh    # FreeLLMAPI 스크립트 본체 (Pages에서 서빙 = README의 설치 URL)
 pve-install-chitube.sh       # ChiTube 스크립트 본체
+pve-install-buckclips.sh     # buckclips 스크립트 본체
 README.md
 ```
 

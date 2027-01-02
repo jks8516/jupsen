@@ -80,6 +80,12 @@ const SCRIPTS = [
     desc: "ChiTube(유튜브·치지직 자동 다운로더/자동 녹화기)를 LXC(Debian 12)에 네이티브 설치 — 무압축 원본 녹화, Plex/Jellyfin 연동, 노래·게시글 저장, 포트 8945. 영상 폴더는 호스트에 바인드 마운트되어 LXC를 지워도 보존. --docker 옵션으로 공식 Docker Compose 모드도 가능",
     repo: "https://github.com/aodrha03/chitube",
   },
+  {
+    file: "pve-install-buckclips.sh",
+    name: "buckclips (버클립스)",
+    desc: "buckclips(오픈소스 AI 클립 생성기, OpusClip 대안)를 LXC(Debian 12)에 네이티브 설치 — 스트림·팟캐스트에서 숏츠 클립 자동 추출, CPU 전사(faster-whisper), 프로젝트 폴더는 호스트에 바인드 마운트. 포트 8765. --docker 옵션으로 공식 Docker Compose 모드도 가능",
+    repo: "https://github.com/jks8516/buckclips",
+  },
 ];
 
 // Pages 배포 위치 기준 URL (로컬에서 열 때도 동작)
