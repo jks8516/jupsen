@@ -180,6 +180,12 @@ systemctl restart chitube         # 재시작 (docker 모드는 docker compose r
 > 참고: 치튜브 웹 화면은 기본 비밀번호가 없습니다. 집 안 네트워크에서만 쓰거나
 > `CHITUBE_PASSWORD`를 지정하세요.
 
+## 잘 발생하는 실패와 대응
+
+| 증상 | 원인 | 스크립트 대응 |
+| --- | --- | --- |
+| `400 invalid property 'nameserver'` 로 `pct create` 실패 | 일부 PVE 9 빌드는 `pct create`의 DNS 설정을 값과 무관하게 거부한다 (GUI 생성은 파라미터를 아예 안 보내서 통과). 호스트 `/etc/resolv.conf`에 `search`/`options` 줄만 있거나 IPv6가 먼저인 환경에서 두드러진다 | 유효 IPv4만 골라(`CT_NS`) 명시하고, 노드가 거부하면 옵션 없이 생성한 뒤 `pct set --nameserver`로 반영한다. `pct set`까지 실패해도 설치 진행, 컨테이너 내부 DNS가 호스트 설정을 상속한다 |
+
 ## 저장소 구조
 
 GitHub Pages는 main 브랜치 루트를 그대로 서빙합니다 (빌드 불필요).
