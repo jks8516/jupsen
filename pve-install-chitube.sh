@@ -21,7 +21,14 @@
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.5"
+# PVE 콘솔은 LANG=C 환경으로 나오는 일이 많다 — 그러면 whiptail이 한글을
+# <85><8C> 식으로 깨서 출력하므로 UTF-8 로케일을 강제한다 (C.UTF-8 는 Debian에 항상 있음)
+case "$(locale charmap 2>/dev/null)" in
+    UTF-8) ;;
+    *) export LANG=C.UTF-8 LC_ALL=C.UTF-8 ;;
+esac
+
+readonly SCRIPT_VERSION="2027-01-03.6"
 readonly APP_DIR="/opt/chitube"
 readonly APP_REPO="https://github.com/aodrha03/chitube.git"
 readonly APP_TARBALL="https://github.com/aodrha03/chitube/archive/refs/heads/main.tar.gz"
@@ -740,7 +747,7 @@ run_host() {
             --unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM" --swap 512 \
             --name "$CT_NAME" --hostname "$CT_NAME" \
             --rootfs "${ROOTFS_STORE}:${DISK}" \
-            --net0 name=eth0,bridge=${BRIDGE:-vmbr0},ip=dhcp \
+            --net0 name=eth0,bridge=${BRIDGE:-vmbr0},ip=dhcp --nameserver host \
             --description "ChiTube - 유튜브·치지직 자동 다운로더" --onboot 1 \
             >"$create_log" 2>&1 || rc=$?
         umask "$prev"
@@ -756,15 +763,17 @@ run_host() {
                     --unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM" --swap 512 \
                     --name "$CT_NAME" --hostname "$CT_NAME" \
                     --rootfs "${ROOTFS_STORE}:${DISK}" \
-                    --net0 name=eth0,bridge=${BRIDGE:-vmbr0},ip=dhcp \
+                    --net0 name=eth0,bridge=${BRIDGE:-vmbr0},ip=dhcp --nameserver host \
                     --description "ChiTube - 유튜브·치지직 자동 다운로더" --onboot 1 \
                     >"$create_log" 2>&1 || rc=$?
                 umask "$prev"
                 [[ $rc -ne 0 ]] && {
+                    echo ""
                     cat "$create_log"
                     msg_error "컨테이너 생성 실패 (CT $CTID)"
                 }
             else
+                echo ""
                 cat "$create_log"
                 msg_error "LXC 컨테이너 생성 실패 (CT $CTID, pct 종료 코드 $rc)"
             fi

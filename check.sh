@@ -78,6 +78,13 @@ for f in "${files[@]}"; do
         else
             bad "pct create에 --description 없음 (is_*_ct 판별 불가)"
         fi
+        # PVE 9 일부 노드는 pct create에서 nameserver 파라미터를 암시 검증해
+        # 값이 없으면 400으로 떨어진다 (pve-03 실측). host를 명시하면 확실하다.
+        if grep -qE -- '--nameserver' "$f"; then
+            ok "pct create에 --nameserver 명시 (PVE 9 암시 검증 방지)"
+        else
+            bad "pct create에 --nameserver 없음 (PVE 9 노드에서 400 nameserver 위험)"
+        fi
     fi
 
     # 7) systemctl enable은 sysv-sync 잡출력("Synchronizing state...")이
@@ -99,6 +106,13 @@ for f in "${files[@]}"; do
             ok "whiptail 캐프처 패턴 (3>&1 1>&2 2>&3)"
         else
             bad "whiptail에 공식 캐프처 패턴 없음"
+        fi
+        # PVE 콘솔은 LANG=C인 채로 붙는 일이 많다. 로케일 가드 없이 한글 whiptail을
+        # 띄우면 화면이 <85><8C> 문자열로 깨진다 (pve-03 실측).
+        if grep -q 'LANG=C.UTF-8' "$f"; then
+            ok "whiptail 한글 로케일 가드 (C.UTF-8 강제)"
+        else
+            bad "UTF-8 로케일 가드 없음 — LANG=C 콘솔에서 whiptail 한글이 깨진다"
         fi
     fi
 

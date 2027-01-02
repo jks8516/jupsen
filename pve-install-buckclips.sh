@@ -17,8 +17,15 @@
 set -o errtrace
 set -eo pipefail
 
+# PVE 콘솔은 LANG=C 환경으로 나오는 일이 많다 — 그러면 whiptail이 한글을
+# <85><8C> 식으로 깨서 출력하므로 UTF-8 로케일을 강제한다 (C.UTF-8 는 Debian에 항상 있음)
+case "$(locale charmap 2>/dev/null)" in
+    UTF-8) ;;
+    *) export LANG=C.UTF-8 LC_ALL=C.UTF-8 ;;
+esac
+
 APP_NAME="buckclips"
-SCRIPT_VERSION="2027-01-03.2"
+SCRIPT_VERSION="2027-01-03.3"
 CT_DESCRIPTION="buckclips - 한글 AI 클립 공장 (유튜브·치지직)"
 
 # 설치 소스 (한글 UI + 치지직 지원 포크). --repo/--branch나 환경변수로 교체 가능.
@@ -71,6 +78,8 @@ function msg_ok() {
 
 function msg_info() {
     local message="$1"
+    # 이전 메시지가 아직 열려 있으면 먼저 확정 (고아 스피너 + 줄 오염 방지)
+    kill_spinner
     echo -ne "  ${CYAN}[..]${RESET} ${message}"
     local spin='-\|/' i=0
     (
@@ -690,7 +699,7 @@ run_host() {
             --unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM" --swap 512 \
             --name "$CT_NAME" --hostname "$CT_NAME" \
             --rootfs "${ROOTFS_STORE}:${DISK}" \
-            --net0 name=eth0,bridge=${BRIDGE:-vmbr0},ip=dhcp \
+            --net0 name=eth0,bridge=${BRIDGE:-vmbr0},ip=dhcp --nameserver host \
             --description "$CT_DESCRIPTION" --onboot 1 \
             >"$create_log" 2>&1 || rc=$?
         umask "$prev"
@@ -706,15 +715,17 @@ run_host() {
                     --unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM" --swap 512 \
                     --name "$CT_NAME" --hostname "$CT_NAME" \
                     --rootfs "${ROOTFS_STORE}:${DISK}" \
-                    --net0 name=eth0,bridge=${BRIDGE:-vmbr0},ip=dhcp \
+                    --net0 name=eth0,bridge=${BRIDGE:-vmbr0},ip=dhcp --nameserver host \
                     --description "$CT_DESCRIPTION" --onboot 1 \
                     >"$create_log" 2>&1 || rc=$?
                 umask "$prev"
                 [[ $rc -ne 0 ]] && {
+                    echo ""
                     cat "$create_log"
                     msg_error "컨테이너 생성 실패 (CT $CTID)"
                 }
             else
+                echo ""
                 cat "$create_log"
                 msg_error "LXC 컨테이너 생성 실패 (CT $CTID, pct 종료 코드 $rc)"
             fi
