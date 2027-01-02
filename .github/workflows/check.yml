@@ -1,0 +1,13 @@
+name: check
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 정적 검사 (LF/구문/SCRIPT_VERSION/실전 실패 항목)
+        run: bash check.sh

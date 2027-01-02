@@ -262,6 +262,38 @@ uv run buckclips doctor           # 환경 점검
 > 참고: buckclips에는 로그인이 없습니다. 같은 네트워크 사용자는 모두 클립 공장을
 > 쓸 수 있으니 집 안 네트워크에서만 공개하세요.
 
+## 새 설치 스크립트 만들기
+
+1. [template.sh](template.sh)를 `pve-install-<앱이름>.sh`로 복사 → `TODO(1)~(4)`만 채운다.
+   템플릿이 이미 품고 있는 것: 메시지/스피너, CTID 자동 채번·충돌 시 다음 빈 번호,
+   저장소 자동 인식(`local-lvm` 하드코딩 금지), `pct create` 전 `umask 022`,
+   컨테이너 이름은 프로그램 이름만(중복일 때만 번호 폴백), 템플릿 캐시/다운로드,
+   스스로 `pct exec` 재주입(원본 URL 재다운로드 + CR/구문 무결성 검사),
+   재실행=업데이트 구조(`systemctl restart` 명시), 실패 시 journal 요약, 최종 요약에 IP 출력.
+2. `README.md`와 `index.html`의 `SCRIPTS` 목록에 항목을 추가한다.
+3. 검사기를 돌린다: `bash check.sh`
+   (푸시하면 GitHub Actions가 같은 검사를 자동 수행)
+
+### check.sh가 검사하는 항목 = 실제로 겪고 고친 실패 목록
+
+| 검사 | 실제로 겪은 실패 |
+|---|---|
+| LF 개행 강제 | 저장/경유 경로에 CR이 섞이면 `pct exec` 재주입에서 bash가 의미불명 오류로 죽음 |
+| `bash -n` | 재주입되고서야 구문 오류가 드러나 반쯤 설치된 CT가 남음 |
+| `SCRIPT_VERSION` 형식 | 버전 배너를 안 찍으면 캐시된 구버전을 실행하고도 모름 |
+| `--rootfs` 축약형·저장소 자동 인식 | `local-lvm` 하드코딩 → 그 저장소 없는 노드에서 `pct create` 255. 용량만 전달 → dir/nfs 저장소에서 "volume name '100' does not follow format" |
+| `pct create` 전 `umask 022` | umask 027 셸에서 만든 CT의 `/etc`가 750 → 컨테이너 내부 apt가 group 권한 오류로 깨짐 |
+| `--description` 마크 | 재실행 시 "이 스크립트가 만든 CT"인지 판별 못 해 남의 CT를 덮어씀 |
+| `systemctl enable` 출력 숨김 | sysv 링크 동기화 잡출력(`Synchronizing state...`)이 메시지 라인을 오염 |
+| whiptail `3>&1 1>&2 2>&3` | 캐프처 방향을 틀면 입력값이 에러에 묻히거나 화면이 안 그려짐 |
+| `--name/--hostname`에 CTID 금지 | 이름은 `myapp`만 쓰고, 다른 CT가 이름을 쓴 경우에만 `-CTID` 폴백 |
+| 요약에 `hostname -I` | IP 없이 끝나면 설치 성공하고도 접속 URL을 못 찾음 |
+| `run_inside`+`--inside` 분기 | 배너/설치가 호스트와 컨테이너에서 두 번 실행됨 |
+| README/index 동기화 | 스크립트만 넣고 목록에 안 넣으면 Pages에서 안 보임 |
+
+`bash check.sh`가 통과되면 commit & push. 컨벤션이 궁금하면
+[community-scripts](https://github.com/community-scripts/ProxmoxVE)의 `install/<app>.sh`를 기준으로 삼는다.
+
 ## 저장소 구조
 
 GitHub Pages는 main 브랜치 루트를 그대로 서빙합니다 (빌드 불필요).
@@ -271,6 +303,9 @@ index.html                   # 소개 + 명령어 복사 페이지
 pve-install-freellmapi.sh    # FreeLLMAPI 스크립트 본체 (Pages에서 서빙 = README의 설치 URL)
 pve-install-chitube.sh       # ChiTube 스크립트 본체
 pve-install-buckclips.sh     # buckclips 스크립트 본체
+template.sh                  # 새 스크립트 뼈대 (규약 검증됨, TODO만 채우면 됨)
+check.sh                     # 정적 검사기 (로컬 + GitHub Actions)
+.github/workflows/check.yml  # 푸시 시 check.sh 자동 실행
 README.md
 ```
 
