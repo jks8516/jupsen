@@ -27,7 +27,17 @@ case "$(locale charmap 2>/dev/null)" in
     *) export LANG=C.UTF-8 LC_ALL=C.UTF-8 ;;
 esac
 
-readonly SCRIPT_VERSION="2027-01-03.24"
+
+# PVE 9는 pct create의 nameserver를 JSON Schema(lxc-ip-with-ll-iface-list)로
+# 검증해서 'host' 값까지 400으로 거부하고, 파라미터를 생략하면 호스트
+# /etc/resolv.conf를 자동 주입한다 — 호스트 resolv.conf에 IP가 아닌 항목이
+# 있으면 이쪽도 400 nameserver invalid format (pve-03 실측).
+# 검증된 IP만 명시해 두 경로를 모두 막는다.
+CT_NS=$(awk '/^nameserver/ {print $2}' /etc/resolv.conf 2>/dev/null \
+    | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$|^[0-9A-Fa-f:]+$' | head -1) || true
+readonly CT_NS="${CT_NS:-1.1.1.1}"
+
+readonly SCRIPT_VERSION="2027-01-03.25"
 
 readonly APP_REPO="https://github.com/tashfeenahmed/freellmapi.git"
 readonly APP_TARBALL="https://github.com/tashfeenahmed/freellmapi/archive/refs/heads/main.tar.gz"
@@ -783,7 +793,7 @@ run_host() {
             --unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM" --swap 512 \
             --name "$CT_NAME" --hostname "$CT_NAME" \
             --rootfs "${ROOTFS_STORE}:${DISK}" \
-            --net0 name=eth0,bridge=vmbr0,ip=dhcp --nameserver host \
+            --net0 name=eth0,bridge=vmbr0,ip=dhcp --nameserver "$CT_NS" \
             --description "FreeLLMAPI - OpenAI 호환 무료 LLM API 프록시" --onboot 1 \
             >"$create_log" 2>&1 || rc=$?
         umask "$prev"
@@ -800,7 +810,7 @@ run_host() {
                     --unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM" --swap 512 \
                     --name "$CT_NAME" --hostname "$CT_NAME" \
                     --rootfs "${ROOTFS_STORE}:${DISK}" \
-                    --net0 name=eth0,bridge=vmbr0,ip=dhcp --nameserver host \
+                    --net0 name=eth0,bridge=vmbr0,ip=dhcp --nameserver "$CT_NS" \
                     --description "FreeLLMAPI - OpenAI 호환 무료 LLM API 프록시" --onboot 1 \
                     >"$create_log" 2>&1 || rc=$?
                 umask "$prev"

@@ -284,7 +284,7 @@ uv run buckclips doctor           # 환경 점검
 | `--rootfs` 축약형·저장소 자동 인식 | `local-lvm` 하드코딩 → 그 저장소 없는 노드에서 `pct create` 255. 용량만 전달 → dir/nfs 저장소에서 "volume name '100' does not follow format" |
 | `pct create` 전 `umask 022` | umask 027 셸에서 만든 CT의 `/etc`가 750 → 컨테이너 내부 apt가 group 권한 오류로 깨짐 |
 | `--description` 마크 | 재실행 시 "이 스크립트가 만든 CT"인지 판별 못 해 남의 CT를 덮어씀 |
-| `pct create`에 `--nameserver` | PVE 9 노드(pve-03)에서 암시 nameserver가 빈 값으로 검증돼 `nameserver: invalid format` 400으로 생성 실패 |
+| `pct create`에 `--nameserver` IP | PVE 9는 nameserver를 IP 목록으로만 받고 `host`를 거부하고, 생략 시 호스트 resolv.conf를 자동 주입한다 — pve-03에서 두 경우 모두 `nameserver: invalid format` 400. 호스트 resolv.conf에서 검증한 IP만 명시한다 |
 | `systemctl enable` 출력 숨김 | sysv 링크 동기화 잡출력(`Synchronizing state...`)이 메시지 라인을 오염 |
 | whiptail `3>&1 1>&2 2>&3` | 캐프처 방향을 틀면 입력값이 에러에 묻히거나 화면이 안 그려짐 |
 | whiptail 전 UTF-8 로케일 가드 | PVE 웹 콘솔은 LANG=C로 붙는다 → 한글 메뉴가 `<85><8C>` 바이트 더미로 깨짐 (pve-03 실측) |

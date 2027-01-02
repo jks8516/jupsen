@@ -78,12 +78,13 @@ for f in "${files[@]}"; do
         else
             bad "pct create에 --description 없음 (is_*_ct 판별 불가)"
         fi
-        # PVE 9 일부 노드는 pct create에서 nameserver 파라미터를 암시 검증해
-        # 값이 없으면 400으로 떨어진다 (pve-03 실측). host를 명시하면 확실하다.
-        if grep -qE -- '--nameserver' "$f"; then
-            ok "pct create에 --nameserver 명시 (PVE 9 암시 검증 방지)"
+        # PVE 9는 nameserver를 IP 목록 스키마로만 검증해서 'host' 값이 400으로
+        # 거부되고, 파라미터를 생략하면 호스트 resolv.conf가 자동 주입돼 같은
+        # 오류가 날 수 있다 (pve-03 실측). 검증한 IP를 담은 변수를 명시해야 한다.
+        if grep -qE -- '--nameserver "\$\{?CT_NS' "$f"; then
+            ok "pct create에 --nameserver IP 명시 (PVE 9 스키마/자동주입 방지)"
         else
-            bad "pct create에 --nameserver 없음 (PVE 9 노드에서 400 nameserver 위험)"
+            bad 'pct create에 --nameserver "$CT_NS" 형태의 IP 명시 필요 (host/생략 시 PVE 9에서 400)'
         fi
     fi
 
