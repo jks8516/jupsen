@@ -29,16 +29,54 @@ case "$(locale charmap 2>/dev/null)" in
 esac
 
 
-# PVE 9는 pct create의 nameserver를 JSON Schema(lxc-ip-with-ll-iface-list)로
-# 검증해서 'host' 값까지 400으로 거부하고, 파라미터를 생략하면 호스트
-# /etc/resolv.conf를 자동 주입한다 — 호스트 resolv.conf에 IP가 아닌 항목이
-# 있으면 이쪽도 400 nameserver invalid format (pve-03 실측).
-# 검증된 IP만 명시해 두 경로를 모두 막는다.
-CT_NS=$(awk '/^nameserver/ {print $2}' /etc/resolv.conf 2>/dev/null \
-    | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$|^[0-9A-Fa-f:]+$' | head -1) || true
+# PVE 9는 nameserver를 IP 스키마(lxc-ip-with-ll-iface)로만 검증해 'host' 값과
+# IP가 아닌 항목을 400으로 거부하고(pve-03 실측), 파라미터를 생략하면 호스트
+# /etc/resolv.conf를 자동 주입해 같은 오류가 재현될 수 있다. 호스트에서
+# 유효한 IPv4 DNS만 골라 명시하고(없으면 게이트웨이, 그것도 없으면 1.1.1.1),
+# 그래도 노드가 create 단에서 거부하면 옵션 없이 만들고 pct set으로 반영한다.
+CT_NS=$(awk '/^nameserver/ && $2 ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/ {
+        split($2, o, ".")
+        if (o[1] < 256 && o[2] < 256 && o[3] < 256 && o[4] < 256) { print $2; exit }
+    }' /etc/resolv.conf 2>/dev/null) || true
+if [[ -z "${CT_NS}" ]]; then
+    CT_NS=$(ip -4 route show default 2>/dev/null | awk '/^default/ {print $3; exit}') || true
+fi
 readonly CT_NS="${CT_NS:-1.1.1.1}"
 
-readonly SCRIPT_VERSION="2027-01-03.7"
+# pve-03 실측: 유효한 IP로도 --nameserver를 create 단계에서 400으로 거부하는
+# PVE 노드가 있다. 그런 경우 옵션을 빼고 다시 만들고 생성 후 pct set으로 반영한다.
+function run_pct_create() {
+    local log="$1"; shift
+    local rc=0
+    pct create "$@" >"$log" 2>&1 || rc=$?
+    [[ $rc -eq 0 ]] && return 0
+    grep -qi 'nameserver' "$log" || return "$rc"
+    msg_warn "이 PVE 노드가 create의 --nameserver를 거부했습니다. 옵션 없이 만들고 pct set으로 적용합니다"
+    local -a args=()
+    local -i skip=0
+    local a
+    for a in "$@"; do
+        if (( skip )); then skip=0; continue; fi
+        if [[ "$a" == "--nameserver" ]]; then skip=1; continue; fi
+        args+=("$a")
+    done
+    local -i i=0
+    local vmid=""
+    while (( i < ${#args[@]} )); do
+        if [[ "${args[i]}" == "--vmid" ]]; then vmid="${args[i + 1]}"; break; fi
+        if [[ "${args[i]}" =~ ^[0-9]+$ ]]; then vmid="${args[i]}"; break; fi
+        (( i++ ))
+    done
+    pct create "${args[@]}" >"$log" 2>&1 || rc=$?
+    if [[ $rc -eq 0 && -n "$vmid" ]]; then
+        pct set "$vmid" --nameserver "$CT_NS" 2>/dev/null \
+            || echo -e "  ${YELLOW}DNS($CT_NS) 적용 실패 — 컨테이너 내부 DNS를 확인하세요${RESET}"
+    fi
+    return "$rc"
+}
+
+
+readonly SCRIPT_VERSION="2027-01-03.8"
 readonly APP_DIR="/opt/chitube"
 readonly APP_REPO="https://github.com/aodrha03/chitube.git"
 readonly APP_TARBALL="https://github.com/aodrha03/chitube/archive/refs/heads/main.tar.gz"
@@ -753,7 +791,7 @@ run_host() {
         rc=0
         umask 022
         CT_NAME=$(ct_name_for chitube "$CTID")
-        pct create "$CTID" "local:vztmpl/${template}" \
+        run_pct_create "$create_log" "$CTID" "local:vztmpl/${template}" \
             --unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM" --swap 512 \
             --name "$CT_NAME" --hostname "$CT_NAME" \
             --rootfs "${ROOTFS_STORE}:${DISK}" \
@@ -769,7 +807,7 @@ run_host() {
                 umask 022
                 rc=0
                 CT_NAME=$(ct_name_for chitube "$CTID")
-                pct create "$CTID" "local:vztmpl/${template}" \
+                run_pct_create "$create_log" "$CTID" "local:vztmpl/${template}" \
                     --unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM" --swap 512 \
                     --name "$CT_NAME" --hostname "$CT_NAME" \
                     --rootfs "${ROOTFS_STORE}:${DISK}" \

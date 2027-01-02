@@ -78,13 +78,19 @@ for f in "${files[@]}"; do
         else
             bad "pct create에 --description 없음 (is_*_ct 판별 불가)"
         fi
-        # PVE 9는 nameserver를 IP 목록 스키마로만 검증해서 'host' 값이 400으로
+        # PVE 9는 nameserver를 IP 스키마로만 검증해서 'host' 값이 400으로
         # 거부되고, 파라미터를 생략하면 호스트 resolv.conf가 자동 주입돼 같은
-        # 오류가 날 수 있다 (pve-03 실측). 검증한 IP를 담은 변수를 명시해야 한다.
+        # 오류가 날 수 있다 (pve-03 실측). 검증한 IP 변수를 명시하고, create 단
+        # 자체에서 거부하는 노드는 run_pct_create 헬퍼가 pct set으로 폴백한다.
         if grep -qE -- '--nameserver "\$\{?CT_NS' "$f"; then
             ok "pct create에 --nameserver IP 명시 (PVE 9 스키마/자동주입 방지)"
         else
             bad 'pct create에 --nameserver "$CT_NS" 형태의 IP 명시 필요 (host/생략 시 PVE 9에서 400)'
+        fi
+        if grep -q 'function run_pct_create' "$f"; then
+            ok "run_pct_create 폴백 정의 (노드가 create의 nameserver를 거부해도 계속 진행)"
+        else
+            bad 'run_pct_create 헬퍼 없음 (create 단계 nameserver 400 노드에서 설치 중단됨)'
         fi
     fi
 
