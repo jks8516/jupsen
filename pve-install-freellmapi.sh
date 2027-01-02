@@ -6,6 +6,7 @@
 # Style: community-scripts.org (https://community-scripts.org) 설치 스크립트 규약
 #
 # FreeLLMAPI — 가상 LXC 컨테이너에 OpenAI 호환 무료 LLM API 프록시 설치
+#   (기본: 네이티브 systemd 직실행, --docker로 컨테이너 이미지 실행 모드)
 #
 # Usage:
 #   bash -c "$(wget -qLO - https://jks8516.github.io/pve-scripts/pve-install-freellmapi.sh?v=$(date +%s%N))"
@@ -19,7 +20,11 @@
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.22"
+readonly SCRIPT_VERSION="2027-01-02.23"
+
+readonly APP_REPO="https://github.com/tashfeenahmed/freellmapi.git"
+readonly APP_TARBALL="https://github.com/tashfeenahmed/freellmapi/archive/refs/heads/main.tar.gz"
+readonly APP_DIR="/opt/freellmapi"
 
 # ==========================================
 # Colors & Messages (community-scripts 방식)
@@ -126,6 +131,7 @@ CORES="2"
 RAM="2048"
 FLLM_PORT="8080"
 FLLM_KEYFILE=""
+MODE="${MODE:-native}"   # native = Node 직실행(기본), docker = 공식 컨테이너 이미지
 ASK=1
 
 while [[ $# -gt 0 ]]; do
@@ -134,6 +140,8 @@ while [[ $# -gt 0 ]]; do
         --port) FLLM_PORT="$2"; shift ;;
         --keyfile) FLLM_KEYFILE="$2"; shift ;;
         --yes) ASK=0 ;;
+        --docker) MODE="docker" ;;
+        --native) MODE="native" ;;
         --port=*) FLLM_PORT="${1#*=}" ;;
         --disk=*) DISK="${1#*=}" ;;
         --cores=*) CORES="${1#*=}" ;;
@@ -149,6 +157,10 @@ DISK="${var_disk:-$DISK}"
 CORES="${var_cpu:-$CORES}"
 RAM="${var_ram:-$RAM}"
 FLLM_PORT="${var_port:-$FLLM_PORT}"
+case "${MODE,,}" in
+    docker | compose) MODE="docker" ;;
+    *) MODE="native" ;;
+esac
 
 if [[ -n "$CTID" && ! "$CTID" =~ ^[0-9]+$ ]]; then
     msg_error "CTID는 숫자여야 합니다: '$CTID'"
@@ -183,6 +195,21 @@ function next_free_ctid() {
         id=$((id + 1))
     done
     echo "$id"
+}
+
+# 컨테이너 이름은 프로그램 이름 그대로 쓴다. 다른 CT가 그 이름(또는 hostname)을
+# 이미 쓰이고 있을 때만 이름-번호로 폴백한다 (PVE는 name 중복을 거부한다)
+function ct_name_for() {
+    local base="$1" id="$2" f
+    for f in /etc/pve/lxc/*.conf; do
+        [[ -f "$f" ]] || continue
+        [[ "$(basename "$f" .conf)" == "$id" ]] && continue
+        if grep -qE "^(name|hostname): ${base}( |$)" "$f"; then
+            echo "${base}-${id}"
+            return 0
+        fi
+    done
+    echo "$base"
 }
 
 # CT 루트 볼륨을 만들 저장소를 자동 고른다.
@@ -264,29 +291,9 @@ function pick_rootfs() {
 # ==========================================
 # 내부 실행: 컨테이너 안에서 FreeLLMAPI 설치
 # ==========================================
-run_inside() {
-    # 배너는 진입점에서만 출력한다 (호스트 → pct exec 재주입 시 두 번 찍히지 않게)
 
-    # setting_up_container / network_check 상당
-    if ! command -v apt-get &>/dev/null; then
-        msg_error "Debian 계열(LXC) 컨테이너 안에서만 설치할 수 있습니다"
-    fi
-    if ! ping -c1 -W3 deb.debian.org &>/dev/null; then
-        msg_error "인터넷 연결이 없습니다 (deb.debian.org ping 실패)"
-    fi
-
-    # update_os 상당
-    msg_info "패키지 목록 갱신 중"
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update &>/dev/null
-    apt-get dist-upgrade -y -o Dpkg::Options::="--force-confold" &>/dev/null
-    msg_ok "시스템 갱신"
-
-    msg_info "필수 패키지 설치 중"
-    apt-get install -y ca-certificates curl gnupg cron openssl iputils-ping &>/dev/null
-    msg_ok "필수 패키지"
-
-    # setup_docker 상당: Docker CE 저장소 + compose 플러그인
+# setup_docker 상당: Docker CE 저장소 + compose 플러그인 (--docker 모드용)
+function install_docker_ce() {
     msg_info "Docker CE 설치 중"
     install -m 0755 -d /etc/apt/keyrings
     curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
@@ -330,27 +337,15 @@ https://download.docker.com/linux/debian bookworm stable" \
     if ! grep -q '^0::/' /proc/self/cgroup 2>/dev/null; then
         msg_error "컨테이너에 cgroup v2가 없습니다. CT 옵션에 nesting=1 (unprivileged) 인지 확인하세요"
     fi
+}
 
-    # 암호화 키 파일 (ENCRYPTION_KEY): 이미 있으면 재사용, 없으면 새로 생성
-    msg_info "암호화 키 준비 중"
-    local key=""
-    if [[ -n "$FLLM_KEYFILE" && -s "$FLLM_KEYFILE" ]]; then
-        key=$(head -c 64 "$FLLM_KEYFILE")
-        msg_ok "기존 암호화 키 재사용 ($(basename "$FLLM_KEYFILE"))"
-    elif [[ -f /etc/freellmapi/apikey && -s /etc/freellmapi/apikey ]]; then
-        key=$(head -c 64 /etc/freellmapi/apikey)
-        msg_ok "기존 암호화 키 재사용 (/etc/freellmapi/apikey)"
-    else
-        key=$(openssl rand -hex 32)
-        install -d -m 700 /etc/freellmapi
-        echo -n "$key" >/etc/freellmapi/apikey
-        chmod 600 /etc/freellmapi/apikey
-        msg_ok "새 암호화 키 생성"
-    fi
-
-    # 컨테이너 구동 (기존 것이 있으면 이미지/설정만 갱신하고 재작성)
-    # 사양: 게이트웨이는 컨테이너 내부 3001 포트, ENCRYPTION_KEY(64-hex) 필수,
-    # 데이터는 명명 볼륨 freellmapi-data:/app/server/data (재설치 시 보존)
+# Docker 모드 구동: 공식 이미지 + 명명 볼륨 (데이터는 freellmapi-data:/app/server/data)
+function run_docker_app() {
+    local key="$1"
+    # 이전 설치(네이티브 모드)가 포트를 물고 있으면 먼저 내린다
+    systemctl disable --now freellmapi &>/dev/null || true
+    rm -f /etc/systemd/system/freellmapi.service
+    systemctl daemon-reload 2>/dev/null || true
     msg_info "FreeLLMAPI 컨테이너 시작 중"
     if docker inspect freellmapi &>/dev/null; then
         docker rm -f freellmapi &>/dev/null
@@ -374,6 +369,188 @@ https://download.docker.com/linux/debian bookworm stable" \
         ghcr.io/tashfeenahmed/freellmapi:latest &>/dev/null
     msg_ok "컨테이너 시작"
 
+    # cron: 재부팅 후에도 자동 시작되도록 (restart: unless-stopped 보조)
+    msg_info "자동 시작 등록 중"
+    echo '@reboot root docker start freellmapi' >/etc/cron.d/freellmapi-boot
+    chmod 0644 /etc/cron.d/freellmapi-boot
+    msg_ok "자동 시작"
+}
+
+# 네이티브: Node.js 24 (공식 Dockerfile과 동일 메이저) + 네이티브 모듈 빌드 도구류
+function install_native_node() {
+    msg_info "Node.js 24 설치 중 (NodeSource)"
+    apt-get install -y git python3 make g++ &>/dev/null
+    curl -fsSL https://deb.nodesource.com/setup_24.x | bash - &>/dev/null &&
+        apt-get install -y nodejs &>/dev/null
+    command -v node &>/dev/null ||
+        msg_error "Node.js 설치 실패 (deb.nodesource.com 접속을 확인하세요)"
+    msg_ok "Node.js $(node -v)"
+}
+
+# 클론/추출 전에 앱 코드가 있던 자리만 비운다. 서버 데이터(server/data)는 그 자리에 둔다
+function clear_app_dir() {
+    [[ -d "$APP_DIR" ]] || { mkdir -p "$APP_DIR"; return 0; }
+    mkdir -p "$APP_DIR/server/data"
+    find "$APP_DIR" -mindepth 1 -maxdepth 1 ! -name server \
+        -exec rm -rf {} + 2>/dev/null || true
+    find "$APP_DIR/server" -mindepth 1 -maxdepth 1 ! -name data \
+        -exec rm -rf {} + 2>/dev/null || true
+}
+
+# FreeLLMAPI 코드 배치: 없으면 클론, 이미 있으면 갱신 (재실행 = 업데이트).
+# apt는 되는데 github.com의 git 통신만 실패하는 노드가 있어 tarball을 폴백으로 둔다.
+function fetch_app_code() {
+    msg_info "FreeLLMAPI 코드 받는 중"
+    local clone_log="/tmp/freellmapi-clone.log"
+    if [[ -d "$APP_DIR/.git" ]]; then
+        git -C "$APP_DIR" pull --ff-only >"$clone_log" 2>&1 ||
+            msg_warn "git pull 실패 — 현재 버전으로 계속합니다 ($(tail -n1 "$clone_log" 2>/dev/null))"
+        msg_ok "FreeLLMAPI 코드 갱신 (git pull)"
+    elif [[ -f "$APP_DIR/.tarball-install" ]]; then
+        curl -fsSL --retry 3 --connect-timeout 10 "$APP_TARBALL" \
+            | tar xz --strip-components=1 -C "$APP_DIR" 2>/dev/null ||
+            msg_warn "tarball 갱신 실패 — 현재 버전으로 계속합니다"
+        msg_ok "FreeLLMAPI 코드 갱신 (tarball)"
+    else
+        local cloned=0 try
+        for try in 1 2 3; do
+            clear_app_dir
+            if GIT_TERMINAL_PROMPT=0 git clone --depth 1 "$APP_REPO" "$APP_DIR" \
+                    >"$clone_log" 2>&1; then
+                cloned=1
+                break
+            fi
+            sleep 3
+        done
+        if [[ $cloned -eq 1 ]]; then
+            msg_ok "FreeLLMAPI 클론"
+        else
+            msg_warn "git clone 실패 — tarball로 재시도: $(tail -n1 "$clone_log" 2>/dev/null)"
+            clear_app_dir
+            if curl -fsSL --retry 3 --connect-timeout 10 "$APP_TARBALL" \
+                    | tar xz --strip-components=1 -C "$APP_DIR"; then
+                touch "$APP_DIR/.tarball-install"
+                msg_ok "FreeLLMAPI 코드 수신 (tarball)"
+            else
+                msg_error "FreeLLMAPI 코드를 받지 못했습니다 (git/tarball 모두 실패). 컨테이너에서 github.com 접속을 확인하세요"
+            fi
+        fi
+    fi
+}
+
+# 네이티브 실행 환경: npm 빌드 + 환경파일 + systemd 유닛 (docker의 restart 정책 상당)
+function run_native_app() {
+    local key="$1"
+    msg_info "의존성 설치 + 빌드 중 (npm ci · npm run build, 첫 설치는 몇 분 걸림)"
+    local build_log="/tmp/freellmapi-build.log"
+    npm --prefix "$APP_DIR" ci --no-audit --no-fund >"$build_log" 2>&1 || {
+        tail -n 20 "$build_log"
+        msg_error "npm ci 실패 (위 로그 참고)"
+    }
+    npm --prefix "$APP_DIR" run build >>"$build_log" 2>&1 || {
+        tail -n 20 "$build_log"
+        msg_error "npm run build 실패 (위 로그 참고)"
+    }
+    msg_ok "빌드 완료"
+
+    # 환경파일: PORT를 직접 바인딩(매핑 없음). 키는 Docker 버전과 같은 apikey 사용
+    install -d -m 700 /etc/freellmapi
+    cat >/etc/freellmapi/native.env <<EOF
+NODE_ENV=production
+PORT=$FLLM_PORT
+HOST_BIND=0.0.0.0
+FREELLMAPI_HOST_BIND=0.0.0.0
+TZ=Asia/Seoul
+FREELLMAPI_INSTALL_METHOD=native
+ENCRYPTION_KEY=$key
+EOF
+    chmod 600 /etc/freellmapi/native.env
+    mkdir -p "$APP_DIR/server/data"
+
+    # 이전 설치(Docker 모드)가 남아 있으면 포트를 물려주고 내린다
+    docker rm -f freellmapi &>/dev/null || true
+    rm -f /etc/cron.d/freellmapi-boot
+
+    cat >/etc/systemd/system/freellmapi.service <<'EOF'
+[Unit]
+Description=FreeLLMAPI - OpenAI compatible free LLM API proxy
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/freellmapi
+EnvironmentFile=/etc/freellmapi/native.env
+ExecStart=/usr/bin/node server/dist/index.js
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+
+    msg_info "FreeLLMAPI 서비스 시작 중"
+    # 재실행(업데이트)이면 이미 떠 있는 서비스라도 재시작해야 새 빌드가 반영된다
+    if ! systemctl restart freellmapi &>/dev/null; then
+        journalctl -u freellmapi --no-pager | tail -n 20
+        msg_error "FreeLLMAPI 서비스 시작 실패 (위 journal 로그 참고)"
+    fi
+    systemctl enable freellmapi &>/dev/null || true
+    msg_ok "FreeLLMAPI 서비스 시작 (systemd)"
+}
+
+run_inside() {
+    # 배너는 진입점에서만 출력한다 (호스트 → pct exec 재주입 시 두 번 찍히지 않게)
+
+    # setting_up_container / network_check 상당
+    if ! command -v apt-get &>/dev/null; then
+        msg_error "Debian 계열(LXC) 컨테이너 안에서만 설치할 수 있습니다"
+    fi
+    if ! ping -c1 -W3 deb.debian.org &>/dev/null; then
+        msg_error "인터넷 연결이 없습니다 (deb.debian.org ping 실패)"
+    fi
+
+    # update_os 상당
+    msg_info "패키지 목록 갱신 중"
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update &>/dev/null
+    apt-get dist-upgrade -y -o Dpkg::Options::="--force-confold" &>/dev/null
+    msg_ok "시스템 갱신"
+
+    msg_info "필수 패키지 설치 중"
+    apt-get install -y ca-certificates curl gnupg cron openssl iputils-ping &>/dev/null
+    msg_ok "필수 패키지"
+
+    # 암호화 키 파일 (ENCRYPTION_KEY): 이미 있으면 재사용, 없으면 새로 생성
+    msg_info "암호화 키 준비 중"
+    local key=""
+    if [[ -n "$FLLM_KEYFILE" && -s "$FLLM_KEYFILE" ]]; then
+        key=$(head -c 64 "$FLLM_KEYFILE")
+        msg_ok "기존 암호화 키 재사용 ($(basename "$FLLM_KEYFILE"))"
+    elif [[ -f /etc/freellmapi/apikey && -s /etc/freellmapi/apikey ]]; then
+        key=$(head -c 64 /etc/freellmapi/apikey)
+        msg_ok "기존 암호화 키 재사용 (/etc/freellmapi/apikey)"
+    else
+        key=$(openssl rand -hex 32)
+        install -d -m 700 /etc/freellmapi
+        echo -n "$key" >/etc/freellmapi/apikey
+        chmod 600 /etc/freellmapi/apikey
+        msg_ok "새 암호화 키 생성"
+    fi
+
+    # 모드 분기: native = Node 직실행(systemd), docker = 공식 이미지 컨테이너
+    local app_log_cmd=""
+    if [[ "$MODE" == "docker" ]]; then
+        install_docker_ce
+        run_docker_app "$key"
+        app_log_cmd="docker logs -f freellmapi"
+    else
+        install_native_node
+        fetch_app_code
+        run_native_app "$key"
+        app_log_cmd="journalctl -u freellmapi -f"
+    fi
+
     # 헬스체크: /api/ping 은 인증이 없다 (60초 대기)
     msg_info "헬스체크 대기 중"
     local ok=0
@@ -387,10 +564,16 @@ https://download.docker.com/linux/debian bookworm stable" \
     if [[ $ok -eq 1 ]]; then
         msg_ok "헬스체크 통과 (/api/ping)"
     else
-        echo -e "${CYAN}--- docker ps / 로그 마지막 20행 ---${RESET}"
-        docker ps -a --filter name=freellmapi 2>&1 | head -n 5
-        docker logs --tail 20 freellmapi 2>&1 | tail -n 20
-        msg_error "컨테이너가 응답하지 않습니다 (위 로그 참고)"
+        if [[ "$MODE" == "docker" ]]; then
+            echo -e "${CYAN}--- docker ps / 로그 마지막 20행 ---${RESET}"
+            docker ps -a --filter name=freellmapi 2>&1 | head -n 5
+            docker logs --tail 20 freellmapi 2>&1 | tail -n 20
+        else
+            echo -e "${CYAN}--- systemd freellmapi 상태 / 로그 마지막 20행 ---${RESET}"
+            systemctl status freellmapi --no-pager 2>&1 | head -n 12
+            journalctl -u freellmapi --no-pager -n 20
+        fi
+        msg_error "FreeLLMAPI가 응답하지 않습니다 (위 로그 참고)"
     fi
 
     # 최초 접속 설정 코드: 서버가 부팅 시 "First-run setup code: <code>" 형태로
@@ -398,37 +581,37 @@ https://download.docker.com/linux/debian bookworm stable" \
     local setup_code=""
     if [[ $ok -eq 1 ]]; then
         for _ in $(seq 1 10); do
-            setup_code=$(docker logs freellmapi 2>&1 | grep -i 'first-run setup code' | tail -n 1 |
-                sed -E 's/.*[Cc][Oo][Dd][Ee]:[[:space:]]*//; s/[[:space:]]*$//')
+            if [[ "$MODE" == "docker" ]]; then
+                setup_code=$(docker logs freellmapi 2>&1 | grep -i 'first-run setup code' | tail -n 1 |
+                    sed -E 's/.*[Cc][Oo][Dd][Ee]:[[:space:]]*//; s/[[:space:]]*$//')
+            else
+                setup_code=$(journalctl -u freellmapi --no-pager 2>/dev/null |
+                    grep -i 'first-run setup code' | tail -n 1 |
+                    sed -E 's/.*[Cc][Oo][Dd][Ee]:[[:space:]]*//; s/[[:space:]]*$//')
+            fi
             [[ -n "$setup_code" ]] && break
             sleep 2
         done
     fi
-
-    # cron: 재부팅 후에도 자동 시작되도록 (restart: unless-stopped 보조)
-    msg_info "자동 시작 등록 중"
-    echo '@reboot root docker start freellmapi' >/etc/cron.d/freellmapi-boot
-    chmod 0644 /etc/cron.d/freellmapi-boot
-    msg_ok "자동 시작"
 
     # motd 상당: 접속 정보 요약
     local ip
     ip=$(hostname -I | awk '{print $1}')
     echo ""
     echo -e "${GREEN}══════════════════════════════════════════════════${RESET}"
-    echo -e "${GREEN}  ✔ FreeLLMAPI 설치 완료${RESET}"
+    echo -e "${GREEN}  ✔ FreeLLMAPI 설치 완료 ($([[ $MODE == docker ]] && echo "Docker" || echo "네이티브"))${RESET}"
     echo -e "${GREEN}══════════════════════════════════════════════════${RESET}"
     echo -e "  ${YELLOW}대시보드:${RESET}  http://${ip}:${FLLM_PORT}"
     echo -e "  ${YELLOW}Base URL :${RESET}  http://${ip}:${FLLM_PORT}/v1"
     if [[ -n "$setup_code" ]]; then
         echo -e "  ${YELLOW}설정 코드:${RESET}  ${setup_code} ${CYAN}(최초 접속 1회용)${RESET}"
     else
-        echo -e "  ${CYAN}설정 코드가 필요하면: docker logs freellmapi | grep -i code${RESET}"
+        echo -e "  ${CYAN}설정 코드가 필요하면: ${app_log_cmd} | grep -i code${RESET}"
     fi
     echo ""
     echo -e "  ${CYAN}최초 접속 시 계정을 만들고 Keys 페이지에서 통합 API 키를 발급받으세요.${RESET}"
     echo -e "  ${CYAN}그 키로 테스트: curl http://${ip}:${FLLM_PORT}/v1/models -H 'Authorization: Bearer <키>'${RESET}"
-    echo -e "  ${YELLOW}로그:${RESET}   docker logs -f freellmapi"
+    echo -e "  ${YELLOW}로그:${RESET}   ${app_log_cmd}"
     echo ""
 }
 
@@ -541,7 +724,7 @@ run_host() {
     fi
 
     echo ""
-    echo "  CTID: $CTID | 디스크: ${DISK}GB | CPU: $CORES | RAM: ${RAM}MB | 포트: $FLLM_PORT (v$SCRIPT_VERSION)"
+    echo "  CTID: $CTID | 디스크: ${DISK}GB | CPU: $CORES | RAM: ${RAM}MB | 포트: $FLLM_PORT | 모드: $([[ $MODE == docker ]] && echo "Docker" || echo "네이티브") (v$SCRIPT_VERSION)"
     echo ""
 
     # --- LXC 생성 (없을 때만) ---
@@ -588,8 +771,10 @@ run_host() {
 
         rc=0
         umask 022
+        CT_NAME=$(ct_name_for freellmapi "$CTID")
         pct create "$CTID" "local:vztmpl/${template}" \
             --unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM" --swap 512 \
+            --name "$CT_NAME" --hostname "$CT_NAME" \
             --rootfs "${ROOTFS_STORE}:${DISK}" \
             --net0 name=eth0,bridge=vmbr0,ip=dhcp \
             --description "FreeLLMAPI - OpenAI 호환 무료 LLM API 프록시" --onboot 1 \
@@ -603,8 +788,10 @@ run_host() {
                 msg_warn "CT $old_ctid 를 다른 프로세스가 선점했습니다. CT $CTID 으로 재시도"
                 umask 022
                 rc=0
+                CT_NAME=$(ct_name_for freellmapi "$CTID")
                 pct create "$CTID" "local:vztmpl/${template}" \
                     --unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM" --swap 512 \
+                    --name "$CT_NAME" --hostname "$CT_NAME" \
                     --rootfs "${ROOTFS_STORE}:${DISK}" \
                     --net0 name=eth0,bridge=vmbr0,ip=dhcp \
                     --description "FreeLLMAPI - OpenAI 호환 무료 LLM API 프록시" --onboot 1 \
@@ -625,18 +812,28 @@ run_host() {
         echo -e "  ${YELLOW}이미 컨테이너 CT $CTID 가 존재합니다. 설정을 적용합니다.${RESET}"
     fi
 
-    # 리소스 설정 재적용 (생성된 컨테이너에도)
+    # 리소스 설정 재적용 (생성된 컨테이너에도). 이름이 바뀌지 않은 기존 CT도 여기서 바꾼다
     msg_info "리소스 설정 적용 중"
+    CT_NAME=$(ct_name_for freellmapi "$CTID")
     pct set "$CTID" --cores "$CORES" --memory "$RAM" --onboot 1 \
+        --name "$CT_NAME" --hostname "$CT_NAME" \
         --description "FreeLLMAPI - OpenAI 호환 무료 LLM API 프록시" 2>/dev/null || true
 
     # Docker 데이터용 바인드 마운트: /var/lib/docker를 로컬 디스크 디렉터리로 덮는다.
     # 비특권 CT는 호스트 root(uid 0) 소유 디렉터리에 접근할 수 없어(dockerd가
     # "chmod /var/lib/docker: operation not permitted"로 죽는다) CT에 대응하는
     # 호스트 uid로 chown하고 acl=1을 준다 (community-scripts와 동일 방식).
+    # 네이티브 모드는 Docker를 쓰지 않으므로 바인드를 걸지 않고, 기존 것이 있으면 걷는다.
     local mp_changed=0 mp_line="" mp_slot="" mp_dir="/var/lib/vz/freellmapi-${CTID}"
     mp_line=$(pct config "$CTID" | grep 'mp=/var/lib/docker' | head -n1 || true)
-    if [[ $mp_line != *acl=1* ]]; then
+    if [[ "$MODE" == "native" && -n "$mp_line" ]]; then
+        mp_slot="${mp_line%%:*}"
+        msg_info "네이티브 모드: 기존 Docker 바인드(${mp_slot}) 제거 중"
+        pct set "$CTID" --delete "$mp_slot" 2>/dev/null || true
+        mp_line=""
+        mp_changed=1
+    fi
+    if [[ "$MODE" == "docker" ]] && [[ $mp_line != *acl=1* ]]; then
         if [[ $mp_line =~ ^(mp[0-9]):[[:space:]]*(.+),mp=/var/lib/docker ]]; then
             mp_slot="${BASH_REMATCH[1]}"
             mp_dir="${BASH_REMATCH[2]}"
@@ -714,6 +911,9 @@ run_host() {
         [[ -f "$self" ]] || msg_error "스크립트 재다운로드 실패 (pct exec 주입용)"
     fi
     local inject=(--inside --port "$FLLM_PORT")
+    if [[ "$MODE" == "docker" ]]; then
+        inject+=(--docker)
+    fi
     if [[ -n "$keyfile" ]]; then
         inject+=(--keyfile "$keyfile")
     fi

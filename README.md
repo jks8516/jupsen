@@ -6,8 +6,8 @@
 
 | 스크립트 | 설명 |
 | --- | --- |
-| [pve-install-freellmapi.sh](pve-install-freellmapi.sh) | [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi)(무료 LLM 통합 게이트웨이)를 LXC + Docker로 설치 (포트 3001) |
-| [pve-install-chitube.sh](pve-install-chitube.sh) | [ChiTube](https://github.com/aodrha03/chitube)(유튜브·치지직 자동 다운로더/녹화기)를 LXC + Docker Compose로 설치 (포트 8945) |
+| [pve-install-freellmapi.sh](pve-install-freellmapi.sh) | [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi)(무료 LLM 통합 게이트웨이)를 LXC 네이티브(systemd)로 설치, `--docker`로 컨테이너 모드 (포트 8080) |
+| [pve-install-chitube.sh](pve-install-chitube.sh) | [ChiTube](https://github.com/aodrha03/chitube)(유튜브·치지직 자동 다운로더/녹화기)를 LXC 네이티브(systemd)로 설치, `--docker`로 Docker Compose 모드 (포트 8945) |
 
 ## FreeLLMAPI 설치 가이드
 
@@ -15,40 +15,39 @@
 PVE 호스트에서 실행하면 **LXC 컨테이너를 직접 만들고(whiptail로 사양을 물어서),
 만들어진 컨테이너 안에서 스스로 다시 실행**되어 설치 전체를 끝냅니다.
 
+**기본은 네이티브 설치**입니다: Docker 없이 컨테이너 안에 리포지토리를 클론하고
+npm으로 빌드한 뒤 systemd 서비스(`freellmapi.service`)로 직접 실행합니다
+(공식 Dockerfile과 같은 Node 24 실행 구성). 공식 컨테이너 이미지 방식대로
+돌리고 싶으면 명령 끝에 `--docker`를 붙이면 됩니다.
+
 ### 설치 (PVE 호스트 셸)
 
 ```bash
+# 네이티브 (기본)
 bash -c "$(curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-freellmapi.sh)"
+
+# Docker 모드 (공식 이미지 + 명명 볼륨)
+curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-freellmapi.sh | bash -s -- --docker
 ```
 
-실행하면 로고와 버전(`v2027-01-02.12` 이후)이 출력되고, whiptail 화면이 순서대로 나옵니다:
-
-1. **설치 확인** — Yes = 대화형으로 사양 지정, No = 기본값으로 즉시 설치
-2. **Container ID** — 비우면 클러스터 전체에서 안 쓰이는 최소 번호 자동 선택
-3. **Root Disk Size (GB)** — 비우면 8
-4. **CPU Cores** — 비우면 1
-5. **Memory (MB)** — 비우면 1024
-6. **FreeLLMAPI Port** — 비우면 3001
-
-저장소는 자동 인식을 우선합니다: 이 노드의 기존 컨테이너가 실제 쓰는 rootfs 저장소
-(`/etc/pve/lxc/*.conf` + `storage.cfg` 대조) → `pvesm status` 사용 가능 저장소 →
-`storage.cfg` 첫 저장소 순으로 고릅니다. 디스크 크기는 community-scripts와 같은
-`--rootfs 저장소:용량` 축약 형식으로 넘기므로 **LVM-thin, ZFS, 디렉터리(NFS 포함)
-모든 저장소에서 동작**합니다.
+실행하면 로고·버전이 출력되고 whiptail 화면으로 CTID / 디스크 / CPU / RAM /
+API 포트를 묻습니다. Enter만 누르면 기본값(디스크 8GB / 2코어 / 2048MB / 포트 8080)으로
+진행되고, 저장소 자동 인식 등 LXC 생성 방식은 ChiTube 가이드와 동일합니다.
+컨테이너 이름은 `freellmapi`로 붙습니다(다른 CT가 같은 이름을 이미 쓰면
+`freellmapi-CTID`로 자동 폴백).
 
 설치가 끝나면 다음이 출력됩니다.
 
 ```
-FreeLLMAPI 설치 완료!
-  API:      http://컨테이너IP:3001/v1
-  API Key:  /etc/freellmapi/key (컨테이너 내부)
+FreeLLMAPI 설치 완료 (네이티브)
+  대시보드:  http://컨테이너IP:8080
+  Base URL :  http://컨테이너IP:8080/v1
+  설정 코드: XXXXXXXX (최초 접속 1회용)
 ```
 
-API Key 확인:
-
-```bash
-pct exec 컨테이너ID -- cat /etc/freellmapi/key
-```
+최초 접속은 브라우저로 `http://컨테이너IP:8080`을 열어 **설정 코드**로 계정을 만들고,
+Keys 페이지에서 통합 API 키를 발급받습니다. 암호화 키(ENCRYPTION_KEY)는 컨테이너 안
+`/etc/freellmapi/apikey`에 저장되고 인스톨러 재실행 시 그대로 재사용됩니다.
 
 ### OpenClaw 연동 예시
 
@@ -56,8 +55,8 @@ pct exec 컨테이너ID -- cat /etc/freellmapi/key
 
 ```json
 {
-  "baseUrl": "http://컨테이너IP:3001/v1",
-  "apiKey": "위에서 확인한 키",
+  "baseUrl": "http://컨테이너IP:8080/v1",
+  "apiKey": "위에서 발급한 키",
   "api": "openai-completions",
   "models": []
 }
@@ -65,30 +64,13 @@ pct exec 컨테이너ID -- cat /etc/freellmapi/key
 
 ### 옵션
 
-설치 값은 대화 화면 대신 환경변수로 고정할 수 있습니다. 명령 앞에 붙이면
-해당 항목은 묻지 않고 그 값으로 진행됩니다.
-
 | 환경변수 | 기본값 | 설명 |
 | --- | --- | --- |
-| `CTID` | 자동 | 컨테이너 ID (지정 시 해당 ID 재사용/재생성) |
-| `STORAGE` | 자동 | rootfs 저장소 |
-| `BRIDGE` | `vmbr0` | 컨테이너 브리지 |
-| `PASSWORD` | 랜덤 | 컨테이너 root 비밀번호 |
-| `FLLM_PORT` | `3001` | FreeLLMAPI 포트 |
-| `LAN_BIND` | `0.0.0.0` | 바인드 주소 (로만면 `127.0.0.1`) |
-| `CT_CORES` / `CT_MEMORY` / `CT_DISK` | `1` / `1024` / `8` | 사양 |
-| `ASK` | `0` | `1` = 대화형 (whiptail) |
+| `CTID` | 자동 | 컨테이너 ID (지정 시 해당 컨테이너 재사용/업데이트) |
+| `MODE` | `native` | `native` = systemd 직실행, `docker` = 공식 컨테이너 이미지 (`--native`/`--docker` 플래그와 동일) |
+| `var_ctid` / `var_disk` / `var_cpu` / `var_ram` / `var_port` | 자동 / 8 / 2 / 2048 / 8080 | community-scripts 규약 프리필 (`--disk=`/`--cores=`/`--ram=`/`--port=`도 동일) |
+| `ASK` | `1` | `0` = 질문 생략·기본값 진행 (`--yes`) |
 | `SCRIPT_URL` | GitHub raw | 재주입 시 스크립트를 다시 받아올 URL |
-
-예시:
-
-```bash
-# 대화형으로 진행
-ASK=1 bash -c "$(curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-freellmapi.sh)"
-
-# 전부 고정으로 무대화 설치
-CTID=101 CT_DISK=16 STORAGE=local-lvm bash -c "$(curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-freellmapi.sh)"
-```
 
 ### 이미 있는 LXC 안에서 설치만
 
@@ -96,14 +78,23 @@ CTID=101 CT_DISK=16 STORAGE=local-lvm bash -c "$(curl -fsSL https://jks8516.gith
 curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-freellmapi.sh | bash -s -- --inside
 ```
 
-Debian 12 기반 컨테이너(시스템d + apt)면 됩니다. 호스트 자동 감지 실패 시
-`PVE_AUTO_DETECT=0`을 붙이면 저장소/브리지/템플릿을 수동 지정합니다.
+### 운영
 
-### 여러 개 설치
+```bash
+pct enter CTID
+journalctl -u freellmapi -f       # 로그 (docker 모드는 docker logs -f freellmapi)
+systemctl restart freellmapi      # 재시작 (docker 모드는 docker restart freellmapi)
+```
 
-같은 명령을 다시 실행하면 새 CTID로 새 인스턴스가 만들어집니다. 특정 인스턴스를
-다시 고르려면 `CTID=번호`를 지정하세요. 이 스크립트가 만든 컨테이너는 설정/재생성되고,
-다른 용도의 컨테이너와 번호가 겹치면 자동으로 다음 빈 번호로 밀립니다.
+설치 코드를 다시 보려면: `journalctl -u freellmapi | grep -i 'setup code'`
+(docker 모드는 `docker logs freellmapi | grep -i 'setup code'`).
+
+### 업데이트
+
+같은 인스톨러 명령을 다시 실행하면 됩니다. 기존 컨테이너를 재사용하고 네이티브 모드는
+`git pull` + `npm ci` + 재빌드로 앱이 갱신되며, 서버 데이터(`server/data`)와
+암호화 키는 그대로 남습니다. 모드 전환(native ↔ `--docker`)도 같은 컨테이너에
+재실행하면 자동으로 뒤를 물려받습니다.
 
 ## ChiTube 설치 가이드
 
@@ -126,7 +117,8 @@ curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-chitube.sh | bash -
 ```
 
 기본 사양은 디스크 24GB / CPU 2코어 / RAM 2048MB / 포트 8945이며, 저장소 자동 인식 등
-LXC 생성 방식은 FreeLLMAPI 가이드와 동일합니다.
+LXC 생성 방식은 FreeLLMAPI 가이드와 동일합니다. 컨테이너 이름은 `chitube`로 붙습니다
+(다른 CT가 같은 이름을 이미 쓰면 `chitube-CTID`로 자동 폴백).
 
 설치가 끝나면 다음이 출력됩니다.
 

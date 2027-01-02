@@ -21,7 +21,7 @@
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.4"
+readonly SCRIPT_VERSION="2027-01-02.5"
 readonly APP_DIR="/opt/chitube"
 readonly APP_REPO="https://github.com/aodrha03/chitube.git"
 readonly APP_TARBALL="https://github.com/aodrha03/chitube/archive/refs/heads/main.tar.gz"
@@ -188,6 +188,21 @@ function next_free_ctid() {
         id=$((id + 1))
     done
     echo "$id"
+}
+
+# 컨테이너 이름은 프로그램 이름 그대로 쓴다. 다른 CT가 그 이름(또는 hostname)을
+# 이미 쓰이고 있을 때만 이름-번호로 폴백한다 (PVE는 name 중복을 거부한다)
+function ct_name_for() {
+    local base="$1" id="$2" f
+    for f in /etc/pve/lxc/*.conf; do
+        [[ -f "$f" ]] || continue
+        [[ "$(basename "$f" .conf)" == "$id" ]] && continue
+        if grep -qE "^(name|hostname): ${base}( |$)" "$f"; then
+            echo "${base}-${id}"
+            return 0
+        fi
+    done
+    echo "$base"
 }
 
 # 저장소 정의 파싱 (/etc/pve/storage.cfg에서 content=images 가진 것만)
@@ -720,9 +735,10 @@ run_host() {
 
         rc=0
         umask 022
+        CT_NAME=$(ct_name_for chitube "$CTID")
         pct create "$CTID" "local:vztmpl/${template}" \
             --unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM" --swap 512 \
-            --hostname "chitube-${CTID}" \
+            --name "$CT_NAME" --hostname "$CT_NAME" \
             --rootfs "${ROOTFS_STORE}:${DISK}" \
             --net0 name=eth0,bridge=${BRIDGE:-vmbr0},ip=dhcp \
             --description "ChiTube - 유튜브·치지직 자동 다운로더" --onboot 1 \
@@ -735,9 +751,10 @@ run_host() {
                 msg_warn "CT $old_ctid 를 다른 프로세스가 선점했습니다. CT $CTID 으로 재시도"
                 umask 022
                 rc=0
+                CT_NAME=$(ct_name_for chitube "$CTID")
                 pct create "$CTID" "local:vztmpl/${template}" \
                     --unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM" --swap 512 \
-                    --hostname "chitube-${CTID}" \
+                    --name "$CT_NAME" --hostname "$CT_NAME" \
                     --rootfs "${ROOTFS_STORE}:${DISK}" \
                     --net0 name=eth0,bridge=${BRIDGE:-vmbr0},ip=dhcp \
                     --description "ChiTube - 유튜브·치지직 자동 다운로더" --onboot 1 \
@@ -758,10 +775,11 @@ run_host() {
         echo -e "  ${YELLOW}이미 컨테이너 CT $CTID 가 존재합니다. 설정을 적용합니다.${RESET}"
     fi
 
-    # 리소스 설정 재적용 (생성된 컨테이너에도)
+    # 리소스 설정 재적용 (생성된 컨테이너에도). 이름이 바뀌지 않은 기존 CT도 여기서 바꾼다
     msg_info "리소스 설정 적용 중"
+    CT_NAME=$(ct_name_for chitube "$CTID")
     pct set "$CTID" --cores "$CORES" --memory "$RAM" --onboot 1 \
-        --hostname "chitube-${CTID}" \
+        --name "$CT_NAME" --hostname "$CT_NAME" \
         --description "ChiTube - 유튜브·치지직 자동 다운로더" 2>/dev/null || true
 
     # Docker 데이터와 받은 영상을 호스트 디렉터리에 둔다 (CT 파괴/재설치로부터 보호).

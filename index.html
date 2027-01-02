@@ -56,10 +56,10 @@
   <div class="sub">개인용 Proxmox VE helper scripts · GitHub Pages 서빙</div>
   <div id="list"></div>
   <div class="foot">
-    옵션(CTID, STORAGE, BRIDGE, PASSWORD, FLLM_PORT, CT_CORES, CT_MEMORY, CT_DISK, LAN_BIND,
-    CHITUBE_PORT, CHITUBE_PASSWORD, MODE)은
-    명령 앞에 <code>KEY=value</code> 형태로 붙이면 됩니다. 예:<br>
-    <code>CTID=101 FLLM_PORT=3001 bash -c "$(curl -fsSL …)"</code> ·
+    옵션(CTID, MODE, var_disk / var_cpu / var_ram / var_port, CHITUBE_PORT, CHITUBE_PASSWORD)은
+    명령 앞에 <code>KEY=value</code> 형태로 붙이면 됩니다. <code>MODE</code>는 두 스크립트 모두
+    기본 <code>native</code>이고 <code>MODE=docker</code>(또는 <code>--docker</code>)로 Docker 모드로 전환됩니다. 예:<br>
+    <code>var_port=3001 bash -c "$(curl -fsSL …)"</code> ·
     <code>CTID=201 CHITUBE_PASSWORD=비밀번호 bash -c "$(curl -fsSL …)"</code>
   </div>
 </div>
@@ -71,7 +71,7 @@ const SCRIPTS = [
   {
     file: "pve-install-freellmapi.sh",
     name: "FreeLLMAPI",
-    desc: "FreeLLMAPI(87개 무료 LLM을 하나의 OpenAI 호환 엔드포인트로)를 LXC(Debian 12) + Docker로 설치 — 통합 키/폴백 라우팅 대시보드, 포트 3001",
+    desc: "FreeLLMAPI(87개 무료 LLM을 하나의 OpenAI 호환 엔드포인트로)를 LXC(Debian 12)에 네이티브 설치 — systemd 직실행(Docker 불필요), 통합 키/폴백 라우팅 대시보드, 포트 8080. --docker 옵션으로 공식 컨테이너 이미지도 가능",
     repo: "https://github.com/tashfeenahmed/freellmapi",
   },
   {
