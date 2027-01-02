@@ -7,6 +7,7 @@
 | 스크립트 | 설명 |
 | --- | --- |
 | [pve-install-freellmapi.sh](pve-install-freellmapi.sh) | [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi)(무료 LLM 통합 게이트웨이)를 LXC + Docker로 설치 (포트 3001) |
+| [pve-install-chitube.sh](pve-install-chitube.sh) | [ChiTube](https://github.com/aodrha03/chitube)(유튜브·치지직 자동 다운로더/녹화기)를 LXC + Docker Compose로 설치 (포트 8945) |
 
 ## FreeLLMAPI 설치 가이드
 
@@ -104,19 +105,86 @@ Debian 12 기반 컨테이너(시스템d + apt)면 됩니다. 호스트 자동 �
 다시 고르려면 `CTID=번호`를 지정하세요. 이 스크립트가 만든 컨테이너는 설정/재생성되고,
 다른 용도의 컨테이너와 번호가 겹치면 자동으로 다음 빈 번호로 밀립니다.
 
+## ChiTube 설치 가이드
+
+[ChiTube](https://github.com/aodrha03/chitube)(유튜브·치지직 자동 다운로더/자동 녹화기)를
+FreeLLMAPI와 같은 규약으로 설치합니다. PVE 호스트에서 실행하면 **LXC 컨테이너를 만들고
+컨테이너 안에서 스스로 다시 실행**되어, 컨테이너 안에서 Docker CE + Compose v2를 설치하고
+`/opt/chitube`를 git 클론한 뒤 `docker compose up -d --build`로 빌드·실행까지 끝냅니다.
+
+### 설치 (PVE 호스트 셸)
+
+```bash
+bash -c "$(curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-chitube.sh)"
+```
+
+기본 사양은 디스크 32GB / CPU 2코어 / RAM 2048MB / 포트 8945이며, 저장소 자동 인식 등
+LXC 생성 방식은 FreeLLMAPI 가이드와 동일합니다. 첫 이미지 빌드에 몇 분 걸립니다.
+
+설치가 끝나면 다음이 출력됩니다.
+
+```
+ChiTube 설치 완료
+  웹 화면:  http://컨테이너IP:8945
+  영상(호스트): /var/lib/vz/chitube-컨테이너ID-downloads
+```
+
+브라우저로 `http://컨테이너IP:8945`를 열면 바로 쓸 수 있습니다. 받은 영상은 컨테이너
+안 `/opt/chitube/downloads`에 저장되고, 이 폴더는 호스트
+`/var/lib/vz/chitube-CTID-downloads`에 바인드 마운트되어 **LXC를 파괴·재설치해도
+영상이 남습니다.** 설정·DB·로그인 쿠키는 컨테이너 안 `/opt/chitube/config`에 있습니다.
+
+### 옵션
+
+| 환경변수 | 기본값 | 설명 |
+| --- | --- | --- |
+| `CTID` | 자동 | 컨테이너 ID (지정 시 해당 컨테이너 재사용/업데이트) |
+| `STORAGE` | 자동 | rootfs 저장소 |
+| `BRIDGE` | `vmbr0` | 컨테이너 브리지 |
+| `CHITUBE_PORT` | `8945` | 웹 포트 (첫 설치 시 컨테이너 `.env`에 기록, 이후엔 `.env`가 우선) |
+| `CHITUBE_PASSWORD` | 없음 | 웹 화면 비밀번호 (첫 설치 시 `.env`에 기록. 외부 공개 시 필수) |
+| `CT_CORES` / `CT_MEMORY` / `CT_DISK` | `2` / `2048` / `32` | 사양 |
+| `ASK` | `0` | `1` = 대화형 (whiptail) |
+| `SCRIPT_URL` | GitHub raw | 재주입 시 스크립트를 다시 받아올 URL |
+
+```bash
+# 대화형으로 진행
+ASK=1 bash -c "$(curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-chitube.sh)"
+
+# 전부 고정으로 무대화 설치
+CTID=201 CT_DISK=64 CHITUBE_PASSWORD=비밀번호 \
+  bash -c "$(curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-chitube.sh)"
+```
+
+### 이미 있는 LXC 안에서 설치만
+
+```bash
+curl -fsSL https://jks8516.github.io/pve-scripts/pve-install-chitube.sh | bash -s -- --inside
+```
+
+### 업데이트
+
+같은 인스톨러 명령을 다시 실행하면 됩니다. 기존 컨테이너를 재사용하고 `git pull` +
+이미지 재빌드로 앱이 갱신되며, `config/`·`downloads/`·`.env`는 그대로 남습니다.
+치튜브 웹 화면의 **설정 → 재시작해서 업데이트**(yt-dlp 갱신)도 정상 동작합니다.
+
+> 참고: 치튜브 웹 화면은 기본 비밀번호가 없습니다. 집 안 네트워크에서만 쓰거나
+> `CHITUBE_PASSWORD`를 지정하세요.
+
 ## 저장소 구조
 
 GitHub Pages는 main 브랜치 루트를 그대로 서빙합니다 (빌드 불필요).
 
 ```
 index.html                   # 소개 + 명령어 복사 페이지
-pve-install-freellmapi.sh    # 스크립트 본체 (Pages에서 서빙 = README의 설치 URL)
+pve-install-freellmapi.sh    # FreeLLMAPI 스크립트 본체 (Pages에서 서빙 = README의 설치 URL)
+pve-install-chitube.sh       # ChiTube 스크립트 본체
 README.md
 ```
 
 ### 버전 규칙과 캐시 대책
 
-`SCRIPT_VERSION`은 `연-월-일.번호` 형식이며 푸시할 때마다 올립니다. 스크립트 로고
+`SCRIPT_VERSION`은 `연-월-일.번호` 형식이며 스크립트별로 별도로 올립니다. 푸시할 때마다 올립니다. 스크립트 로고
 아래에 출력되는 버전으로 실제 받은본이 최신인지 확인할 수 있습니다. GitHub CDN은
 몇 분간 구버전을 서빙할 수 있으므로, 최신본이 바로 안 받을 때는 URL에 nano 타임스탬프를
 붙이세요:

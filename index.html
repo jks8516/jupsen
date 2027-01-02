@@ -56,9 +56,11 @@
   <div class="sub">개인용 Proxmox VE helper scripts · GitHub Pages 서빙</div>
   <div id="list"></div>
   <div class="foot">
-    옵션(CTID, STORAGE, BRIDGE, PASSWORD, FLLM_PORT, CT_CORES, CT_MEMORY, CT_DISK, LAN_BIND)은
+    옵션(CTID, STORAGE, BRIDGE, PASSWORD, FLLM_PORT, CT_CORES, CT_MEMORY, CT_DISK, LAN_BIND,
+    CHITUBE_PORT, CHITUBE_PASSWORD)은
     명령 앞에 <code>KEY=value</code> 형태로 붙이면 됩니다. 예:<br>
-    <code>CTID=101 FLLM_PORT=3001 bash -c "$(curl -fsSL …)"</code>
+    <code>CTID=101 FLLM_PORT=3001 bash -c "$(curl -fsSL …)"</code> ·
+    <code>CTID=201 CHITUBE_PASSWORD=비밀번호 bash -c "$(curl -fsSL …)"</code>
   </div>
 </div>
 <div class="toast" id="toast">클립보드에 복사했습니다</div>
@@ -71,6 +73,12 @@ const SCRIPTS = [
     name: "FreeLLMAPI",
     desc: "FreeLLMAPI(87개 무료 LLM을 하나의 OpenAI 호환 엔드포인트로)를 LXC(Debian 12) + Docker로 설치 — 통합 키/폴백 라우팅 대시보드, 포트 3001",
     repo: "https://github.com/tashfeenahmed/freellmapi",
+  },
+  {
+    file: "pve-install-chitube.sh",
+    name: "ChiTube (치튜브)",
+    desc: "ChiTube(유튜브·치지직 자동 다운로더/자동 녹화기)를 LXC(Debian 12) + Docker Compose로 설치 — 무압축 원본 녹화, Plex/Jellyfin 연동, 노래·게시글 저장, 포트 8945. 영상 폴더는 호스트에 바인드 마운트되어 LXC를 지워도 보존",
+    repo: "https://github.com/aodrha03/chitube",
   },
 ];
 
