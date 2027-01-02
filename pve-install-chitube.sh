@@ -29,7 +29,47 @@ case "$(locale charmap 2>/dev/null)" in
 esac
 
 
-readonly SCRIPT_VERSION="2027-01-03.2"
+# 일부 PVE 9 노드는 pct create의 DNS(nameserver) 검증을 통과시키지 않는다 (pve-03
+# 실측): 옵션을 보내도, 생략해서 호스트 /etc/resolv.conf가 자동 주입되어도
+# "nameserver: invalid format" 400이 난다. 호스트 resolv.conf에 IP로 해석되지
+# 않는 줄(정적 호스트·VPN 주입 항목 등)이 있으면 주입 값이 검증을 깨뜨린다.
+# 그래서 ① 옵션 없이 → ② 유효 IPv4를 명시해서 → ③ 공개 DNS로 한 번 더 시도하고,
+# 세 번 다 실패하면 호스트 resolv.conf를 출력해 원인을 보여준다.
+CT_DNS=$(awk '/^nameserver[[:space:]]/ {
+        n = $2; sub(/%.*/, "", n)
+        if (n ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && length(n) <= 15) { print n; exit }
+    }' /etc/resolv.conf 2>/dev/null) || true
+[[ -z "${CT_DNS}" ]] && CT_DNS=$(ip -4 route show default 2>/dev/null | awk '/^default/ {print $3; exit}') || true
+readonly CT_DNS="${CT_DNS:-1.1.1.1}"
+
+# 사용법: run_pct_create <로그파일> <pct create 인자...>
+# DNS 관련 400일 때만 같은 인자로 DNS 값을 바꿔 재시도하고, 다른 오류는 그대로 돌려보낸다.
+function run_pct_create() {
+    local log="$1"; shift
+    local dns rc
+    local -a dnss=("" "${CT_DNS}")
+    if [[ "${CT_DNS}" != "1.1.1.1" ]]; then dnss+=("1.1.1.1"); fi
+    for dns in "${dnss[@]}"; do
+        rc=0
+        if [[ -z "${dns}" ]]; then
+            pct create "$@" >"$log" 2>&1 || rc=$?
+        else
+            pct create "$@" --nameserver "${dns}" >"$log" 2>&1 || rc=$?
+        fi
+        [[ $rc -eq 0 ]] && return 0
+        grep -qi 'nameserver' "$log" || return "$rc"
+        if [[ -z "${dns}" ]]; then
+            msg_warn "이 PVE 노드가 DNS 자동 주입을 거부했습니다. ${CT_DNS}를 명시해 재시도합니다"
+        else
+            msg_warn "DNS(${dns})로도 거부되었습니다"
+        fi
+    done
+    echo -e "  ${YELLOW}호스트 /etc/resolv.conf (IP가 아닌 nameserver 줄이 있으면 이 노드가 거부합니다):${RESET}"
+    sed 's/^/    /' /etc/resolv.conf 2>/dev/null || true
+    return "$rc"
+}
+
+readonly SCRIPT_VERSION="2027-01-03.3"
 readonly APP_DIR="/opt/chitube"
 readonly APP_REPO="https://github.com/aodrha03/chitube.git"
 readonly APP_TARBALL="https://github.com/aodrha03/chitube/archive/refs/heads/main.tar.gz"
@@ -728,13 +768,13 @@ run_host() {
 
         rc=0
         umask 022
-        pct create "$CTID" "local:vztmpl/${template}" \
+        run_pct_create "$create_log" "$CTID" "local:vztmpl/${template}" \
             --unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM" --swap 512 \
             --hostname "chitube-${CTID}" \
             --rootfs "${ROOTFS_STORE}:${DISK}" \
             --net0 name=eth0,bridge=${BRIDGE:-vmbr0},ip=dhcp \
             --description "ChiTube - 유튜브·치지직 자동 다운로더" --onboot 1 \
-            >"$create_log" 2>&1 || rc=$?
+            || rc=$?
         umask "$prev"
         if [[ $rc -ne 0 ]]; then
             if grep -qiE 'already exists|already in use' "$create_log"; then
@@ -743,13 +783,13 @@ run_host() {
                 msg_warn "CT $old_ctid 를 다른 프로세스가 선점했습니다. CT $CTID 으로 재시도"
                 umask 022
                 rc=0
-                pct create "$CTID" "local:vztmpl/${template}" \
+                run_pct_create "$create_log" "$CTID" "local:vztmpl/${template}" \
                     --unprivileged 1 --features nesting=1 --cores "$CORES" --memory "$RAM" --swap 512 \
                     --hostname "chitube-${CTID}" \
                     --rootfs "${ROOTFS_STORE}:${DISK}" \
                     --net0 name=eth0,bridge=${BRIDGE:-vmbr0},ip=dhcp \
                     --description "ChiTube - 유튜브·치지직 자동 다운로더" --onboot 1 \
-                    >"$create_log" 2>&1 || rc=$?
+                    || rc=$?
                 umask "$prev"
                 [[ $rc -ne 0 ]] && {
                     cat "$create_log"
