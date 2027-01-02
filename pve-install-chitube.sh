@@ -20,9 +20,10 @@
 
 set -e
 
-readonly SCRIPT_VERSION="2027-01-02.1"
+readonly SCRIPT_VERSION="2027-01-02.2"
 readonly APP_DIR="/opt/chitube"
 readonly APP_REPO="https://github.com/aodrha03/chitube.git"
+readonly APP_TARBALL="https://github.com/aodrha03/chitube/archive/refs/heads/main.tar.gz"
 
 # ==========================================
 # Colors & Messages (community-scripts 방식)
@@ -256,6 +257,16 @@ function pick_rootfs() {
 # ==========================================
 # 내부 실행: 컨테이너 안에서 ChiTube 설치
 # ==========================================
+
+# 클론/추출 전에 앱 코드가 있던 자리만 비운다 (downloads는 mp로 빠져나와 있어 안전.
+# 빠져나가지 않은 경우를 대비해 downloads/config는 그 자리에 둔 채 나머지만 지운다)
+function clear_app_dir() {
+    [[ -d "$APP_DIR" ]] || { mkdir -p "$APP_DIR"; return 0; }
+    find "$APP_DIR" -mindepth 1 -maxdepth 1 \
+        ! -name downloads ! -name config ! -name '.env' \
+        -exec rm -rf {} + 2>/dev/null || true
+}
+
 run_inside() {
     if ! command -v apt-get &>/dev/null; then
         msg_error "Debian 계열(LXC) 컨테이너 안에서만 설치할 수 있습니다"
@@ -314,16 +325,45 @@ https://download.docker.com/linux/debian bookworm stable" \
         msg_error "컨테이너에 cgroup v2가 없습니다. CT 옵션에 nesting=1 (unprivileged) 인지 확인하세요"
     fi
 
-    # ChiTube 코드 배치: 없으면 클론, 이미 있으면 git pull로 갱신 (재실행 = 업데이트)
+    # ChiTube 코드 배치: 없으면 클론, 이미 있으면 갱신 (재실행 = 업데이트).
+    # apt는 되는데 github.com의 git 통신만 실패하는 노드가 있어(443 제한·프록시 등)
+    # tarball 직접 다운로드를 폴백으로 둔다. tarball은 기존 파일 위에 덮어쓰므로
+    # config/ · downloads/ · .env 는 보존된다.
     msg_info "ChiTube 코드 받는 중"
+    local clone_log="/tmp/chitube-clone.log"
     if [[ -d "$APP_DIR/.git" ]]; then
-        git -C "$APP_DIR" pull --ff-only &>/dev/null || \
-            msg_warn "git pull 실패 — 현재 버전으로 계속합니다"
+        git -C "$APP_DIR" pull --ff-only >"$clone_log" 2>&1 || \
+            msg_warn "git pull 실패 — 현재 버전으로 계속합니다 ($(tail -n1 "$clone_log" 2>/dev/null))"
         msg_ok "ChiTube 코드 갱신 (git pull)"
+    elif [[ -f "$APP_DIR/.tarball-install" ]]; then
+        curl -fsSL --retry 3 --connect-timeout 10 "$APP_TARBALL" \
+            | tar xz --strip-components=1 -C "$APP_DIR" 2>/dev/null \
+            || msg_warn "tarball 갱신 실패 — 현재 버전으로 계속합니다"
+        msg_ok "ChiTube 코드 갱신 (tarball)"
     else
-        git clone --depth 1 "$APP_REPO" "$APP_DIR" &>/dev/null \
-            || msg_error "git clone 실패 (네트워크 확인)"
-        msg_ok "ChiTube 클론"
+        local cloned=0 try
+        for try in 1 2 3; do
+            clear_app_dir
+            if GIT_TERMINAL_PROMPT=0 git clone --depth 1 "$APP_REPO" "$APP_DIR" \
+                    >"$clone_log" 2>&1; then
+                cloned=1
+                break
+            fi
+            sleep 3
+        done
+        if [[ $cloned -eq 1 ]]; then
+            msg_ok "ChiTube 클론"
+        else
+            msg_warn "git clone 실패 — tarball로 재시도: $(tail -n1 "$clone_log" 2>/dev/null)"
+            clear_app_dir
+            if curl -fsSL --retry 3 --connect-timeout 10 "$APP_TARBALL" \
+                    | tar xz --strip-components=1 -C "$APP_DIR"; then
+                touch "$APP_DIR/.tarball-install"
+                msg_ok "ChiTube 코드 수신 (tarball)"
+            else
+                msg_error "ChiTube 코드를 받지 못했습니다 (git/tarball 모두 실패). 컨테이너에서 github.com 접속을 확인하세요"
+            fi
+        fi
     fi
 
     # .env: 첫 설치 때만 생성 (PORT/TZ, 비밀번호 지정 시 포함). 재실행 시 사용자 수정 보존
